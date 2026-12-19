@@ -1,0 +1,131 @@
+# writ-server on kokuzo's k3s, applied by hand (deploy/README.md).
+# Reachable only on the tailnet, at https://writ.tailc38f.ts.net.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: writ
+---
+# The database lives on the apps SSD pool (dataset apps/writ at /srv/writ),
+# not tank: SQLite fsyncs, and tank's special vdev stalls under fsync load.
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: writ-data
+spec:
+  capacity:
+    storage: 20Gi
+  accessModes: [ReadWriteOnce]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  claimRef:
+    namespace: writ
+    name: writ-data
+  local:
+    path: /srv/writ
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values: [kokuzo]
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: writ-data
+  namespace: writ
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: ""
+  volumeName: writ-data
+  resources:
+    requests:
+      storage: 20Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: writ-server
+  namespace: writ
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate # one SQLite writer
+  selector:
+    matchLabels:
+      app: writ-server
+  template:
+    metadata:
+      labels:
+        app: writ-server
+    spec:
+      securityContext:
+        runAsUser: 10001
+        runAsGroup: 10001
+        runAsNonRoot: true
+      containers:
+        - name: writ-server
+          image: kokuzo.tailc38f.ts.net/writ-server:TAG
+          ports:
+            - containerPort: 8080
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8080
+            periodSeconds: 30
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: writ-data
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: writ
+  namespace: writ
+spec:
+  selector:
+    app: writ-server
+  ports:
+    - port: 8080
+      targetPort: 8080
+---
+# HTTPS on the tailnet: the Tailscale proxy terminates TLS with a tailnet
+# certificate for writ.tailc38f.ts.net.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: writ
+  namespace: writ
+spec:
+  ingressClassName: tailscale
+  defaultBackend:
+    service:
+      name: writ
+      port:
+        number: 8080
+  tls:
+    - hosts: [writ]

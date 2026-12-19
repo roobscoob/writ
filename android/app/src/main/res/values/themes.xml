@@ -1,0 +1,3 @@
+<resources>
+    <style name="Theme.Writ" parent="android:Theme.Material.Light.NoActionBar" />
+</resources>

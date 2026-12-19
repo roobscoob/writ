@@ -1,0 +1,329 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/roobscoob/writ/internal/api"
+	"github.com/roobscoob/writ/internal/grantcert"
+	"github.com/roobscoob/writ/internal/store"
+	"golang.org/x/crypto/ssh"
+)
+
+type approverHandler func(w http.ResponseWriter, r *http.Request, a store.Approver)
+
+// approver requires an approver's bearer token.
+func (s *Server) approver(h approverHandler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !ok {
+			writeError(w, http.StatusUnauthorized, "no bearer token")
+			return
+		}
+		a, err := s.store.ApproverByToken(r.Context(), token)
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusUnauthorized, "unknown or revoked token")
+			return
+		}
+		if err != nil {
+			s.internalError(w, err)
+			return
+		}
+		h(w, r, a)
+	})
+}
+
+func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
+	var req api.PairRequest
+	if !readJSON(w, r, &req) {
+		return
+	}
+	key, _, _, _, err := ssh.ParseAuthorizedKey([]byte(req.CAKey))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "ca_key: "+err.Error())
+		return
+	}
+	if err := grantcert.CheckKey(key); err != nil {
+		writeError(w, http.StatusBadRequest, "ca_key: "+err.Error())
+		return
+	}
+	caKey := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(key)))
+	a, token, err := s.store.Pair(r.Context(), req.Code, caKey, req.PushToken)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusForbidden, "unknown or expired pairing code")
+		return
+	}
+	if err != nil {
+		s.internalError(w, err)
+		return
+	}
+	s.log.Info("approver paired", "approver", a.Name, "ca", ssh.FingerprintSHA256(key))
+	writeJSON(w, http.StatusOK, api.PairResponse{Token: token, Approver: a.Name})
+}
+
+func (s *Server) handleListGrants(w http.ResponseWriter, r *http.Request, _ store.Approver) {
+	grants, err := s.store.ListGrants(r.Context(), 500)
+	if err != nil {
+		s.internalError(w, err)
+		return
+	}
+	// "open" (the default) is what needs attention or is live: pending and
+	// active grants.
+	all := r.URL.Query().Get("state") == "all"
+	now := s.now()
+	out := []api.Grant{}
+	for _, g := range grants {
+		st := g.State(now)
+		if all || st == store.StatePending || st == store.StateActive {
+			out = append(out, toAPIGrant(g, now))
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleGetGrant(w http.ResponseWriter, r *http.Request, _ store.Approver) {
+	g, ok := s.grantOr404(w, r)
+	if !ok {
+		return
+	}
+	writeJSON(w, http.StatusOK, toAPIGrant(g, s.now()))
+}
+
+func (s *Server) handleApprove(w http.ResponseWriter, r *http.Request, a store.Approver) {
+	var req api.ApproveRequest
+	if !readJSON(w, r, &req) {
+		return
+	}
+	g, ok := s.grantOr404(w, r)
+	if !ok {
+		return
+	}
+	if g.Status != store.StatusPending {
+		writeError(w, http.StatusConflict, fmt.Sprintf("grant is %s", g.State(s.now())))
+		return
+	}
+	approval, err := s.checkApproval(r.Context(), a, g, req.Certificate)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if err := s.store.ApproveGrant(r.Context(), g.ID, approval); err != nil {
+		s.storeError(w, err)
+		return
+	}
+	s.hub.notify(g.ID)
+	s.log.Info("grant approved", "id", g.ID, "approver", a.Name, "machines", approval.Machines, "expires", approval.ExpiresAt)
+	s.respondGrant(w, r, g.ID)
+}
+
+// checkApproval checks that certificate is a current writ certificate for
+// exactly this grant's key, ID and serial, signed by this approver's CA, on
+// known machines.
+func (s *Server) checkApproval(ctx context.Context, a store.Approver, g store.Grant, certificate string) (store.Approval, error) {
+	now := s.now()
+	cert, err := grantcert.Parse(certificate)
+	if err != nil {
+		return store.Approval{}, err
+	}
+	terms, err := grantcert.Check(cert, now)
+	if err != nil {
+		return store.Approval{}, err
+	}
+	caKey, _, _, _, err := ssh.ParseAuthorizedKey([]byte(a.CAKey))
+	if err != nil {
+		return store.Approval{}, fmt.Errorf("your CA key on file is unreadable: %w", err)
+	}
+	if !grantcert.SameKey(cert.SignatureKey, caKey) {
+		return store.Approval{}, fmt.Errorf("certificate isn't signed by your CA key (%s)", ssh.FingerprintSHA256(caKey))
+	}
+	agentKey, _, _, _, err := ssh.ParseAuthorizedKey([]byte(g.PublicKey))
+	if err != nil {
+		return store.Approval{}, err
+	}
+	if !grantcert.SameKey(cert.Key, agentKey) {
+		return store.Approval{}, fmt.Errorf("certificate is for a different key than the agent's")
+	}
+	if terms.GrantID != g.ID || terms.Serial != uint64(g.Serial) {
+		return store.Approval{}, fmt.Errorf("certificate is for grant %s (serial %d), not %s (serial %d)",
+			terms.GrantID, terms.Serial, g.ID, g.Serial)
+	}
+	if terms.ValidBefore.Sub(now) > MaxApprovedDuration {
+		return store.Approval{}, fmt.Errorf("certificate runs past %s from now", MaxApprovedDuration)
+	}
+	if err := s.checkMachinesExist(ctx, terms.Machines); err != nil {
+		return store.Approval{}, err
+	}
+	return store.Approval{
+		ApproverID:  a.ID,
+		Certificate: grantcert.Format(cert),
+		Machines:    terms.Machines,
+		ValidAfter:  terms.ValidAfter,
+		ExpiresAt:   terms.ValidBefore,
+	}, nil
+}
+
+func (s *Server) handleDeny(w http.ResponseWriter, r *http.Request, a store.Approver) {
+	var req api.DenyRequest
+	if !readJSON(w, r, &req) {
+		return
+	}
+	id := r.PathValue("id")
+	if err := s.store.DenyGrant(r.Context(), id, a.ID, strings.TrimSpace(req.Reason)); err != nil {
+		s.storeError(w, err)
+		return
+	}
+	s.hub.notify(id)
+	s.log.Info("grant denied", "id", id, "approver", a.Name)
+	s.respondGrant(w, r, id)
+}
+
+func (s *Server) handleRevoke(w http.ResponseWriter, r *http.Request, a store.Approver) {
+	var req api.RevokeRequest
+	if !readJSON(w, r, &req) {
+		return
+	}
+	id := r.PathValue("id")
+	if err := s.store.RevokeGrant(r.Context(), id, a.ID, strings.TrimSpace(req.Reason)); err != nil {
+		s.storeError(w, err)
+		return
+	}
+	s.hub.notify(id)
+	s.log.Info("grant revoked", "id", id, "approver", a.Name)
+	s.respondGrant(w, r, id)
+}
+
+func (s *Server) handleListMachines(w http.ResponseWriter, r *http.Request, _ store.Approver) {
+	machines, err := s.store.ListMachines(r.Context())
+	if err != nil {
+		s.internalError(w, err)
+		return
+	}
+	out := []api.Machine{}
+	for _, m := range machines {
+		out = append(out, api.Machine{
+			Name: m.Name, Address: m.Address, Port: m.Port, HostKey: m.HostKey,
+			LastSeenAt: optTime(m.LastSeenAt),
+		})
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handlePushToken(w http.ResponseWriter, r *http.Request, a store.Approver) {
+	var req api.PushTokenRequest
+	if !readJSON(w, r, &req) {
+		return
+	}
+	if err := s.store.SetPushToken(r.Context(), a.ID, req.Token); err != nil {
+		s.internalError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// checkMachinesExist refuses machine names that aren't enrolled.
+func (s *Server) checkMachinesExist(ctx context.Context, names []string) error {
+	if slices.Equal(names, []string{grantcert.AllMachines}) {
+		return nil
+	}
+	machines, err := s.store.ListMachines(ctx)
+	if err != nil {
+		return err
+	}
+	var unknown []string
+	for _, n := range names {
+		if !slices.ContainsFunc(machines, func(m store.Machine) bool { return m.Name == n }) {
+			unknown = append(unknown, n)
+		}
+	}
+	if len(unknown) > 0 {
+		return fmt.Errorf("unknown machines: %s", strings.Join(unknown, ", "))
+	}
+	return nil
+}
+
+func (s *Server) grantOr404(w http.ResponseWriter, r *http.Request) (store.Grant, bool) {
+	g, err := s.store.Grant(r.Context(), r.PathValue("id"))
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "no such grant")
+		return g, false
+	}
+	if err != nil {
+		s.internalError(w, err)
+		return g, false
+	}
+	return g, true
+}
+
+func (s *Server) respondGrant(w http.ResponseWriter, r *http.Request, id string) {
+	g, err := s.store.Grant(r.Context(), id)
+	if err != nil {
+		s.internalError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, toAPIGrant(g, s.now()))
+}
+
+func (s *Server) storeError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		writeError(w, http.StatusNotFound, "no such grant")
+	case errors.Is(err, store.ErrConflict):
+		writeError(w, http.StatusConflict, err.Error())
+	default:
+		s.internalError(w, err)
+	}
+}
+
+func (s *Server) internalError(w http.ResponseWriter, err error) {
+	s.log.Error("internal error", "err", err)
+	writeError(w, http.StatusInternalServerError, "internal error")
+}
+
+func toAPIGrant(g store.Grant, now time.Time) api.Grant {
+	fingerprint := ""
+	if key, _, _, _, err := ssh.ParseAuthorizedKey([]byte(g.PublicKey)); err == nil {
+		fingerprint = ssh.FingerprintSHA256(key)
+	}
+	return api.Grant{
+		ID: g.ID, Serial: g.Serial, Agent: g.AgentName, State: string(g.State(now)),
+		Name: g.Name, Reason: g.Reason, PublicKey: g.PublicKey, PublicKeyFingerprint: fingerprint,
+		RequestedMachines: g.RequestedMachines, RequestedExpiresAt: g.RequestedExpiresAt, CreatedAt: g.CreatedAt,
+		DecidedAt: optTime(g.DecidedAt), Approver: g.ApproverName, DenyReason: g.DenyReason,
+		Certificate: g.Certificate, Machines: g.Machines,
+		ValidAfter: optTime(g.ValidAfter), ExpiresAt: optTime(g.ExpiresAt),
+		RevokedAt: optTime(g.RevokedAt), RevokedBy: g.RevokedByName, RevokeReason: g.RevokeReason,
+	}
+}
+
+func optTime(t time.Time) *time.Time {
+	if t.IsZero() {
+		return nil
+	}
+	return &t
+}
+
+func readJSON(w http.ResponseWriter, r *http.Request, v any) bool {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		writeError(w, http.StatusBadRequest, "bad JSON: "+err.Error())
+		return false
+	}
+	return true
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, code int, msg string) {
+	writeJSON(w, code, api.Error{Error: msg})
+}

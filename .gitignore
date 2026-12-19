@@ -1,0 +1,5 @@
+result
+/bin/
+*.db
+*.db-*
+.direnv/

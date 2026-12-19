@@ -1,0 +1,74 @@
+# Deploying writ
+
+## Server (kokuzo k3s)
+
+Runs as `writ/writ-server`, one replica, with its SQLite database on the apps
+SSD pool (dataset `apps/writ` at `/srv/writ`, owned by uid 10001, the
+container's user). Tailnet-only, at https://writ.tailc38f.ts.net, through a
+Tailscale Ingress.
+
+Build on kokuzo (it's x86_64-linux) from a copy of the source:
+
+```sh
+rsync -az --delete ./flake.nix ./flake.lock ./go.mod ./go.sum ./cmd ./internal kokuzo:writ-build/
+ssh kokuzo bash -s <<'EOF'
+cd ~/writ-build
+nix build .#writ -o result-writ
+nix build .#serverImage -o result-image
+tag=$(basename $(readlink result-image) | cut -c1-12)   # any unique tag works
+skopeo --insecure-policy copy --dest-tls-verify=false docker-archive:result-image docker://localhost:5000/writ-server:$tag
+EOF
+```
+
+Then substitute the tag into `kokuzo/writ.yaml` and `sudo k3s kubectl apply -f`
+it (first time), or `kubectl -n writ set image deploy/writ-server
+writ-server=kokuzo.tailc38f.ts.net/writ-server:$tag`.
+
+Admin commands run on the host against the live database (SQLite handles the
+two processes), as the database's owner:
+
+```sh
+sudo -u '#10001' ~/writ-build/result-writ/bin/writ-server -db /srv/writ/writ.db agent list
+```
+
+Push notifications need a Firebase service account key in a secret, and the
+deployment pointed at it:
+
+```sh
+sudo k3s kubectl -n writ create secret generic writ-fcm --from-file=service-account.json=KEY.json
+# then mount it and set WRIT_FCM_SERVICE_ACCOUNT=/secrets/fcm/service-account.json
+```
+
+## Outposts
+
+Each machine needs `writ-server machine add NAME ADDRESS` (which prints its
+outpost token) and an `outpost.json`:
+
+```json
+{
+  "machine": "kokuzo",
+  "server": "https://writ.tailc38f.ts.net",
+  "token": "writ_outpost_...",
+  "listen": "<tailnet IP>:2222",
+  "address": "kokuzo.tailc38f.ts.net",
+  "host_key_file": "/var/lib/writ-outpost/host_key",
+  "trusted_cas": ["ssh-rsa AAAA... (the phone's CA: writ-server approver list)"],
+  "user": "agent"
+}
+```
+
+Only the phone's CA goes in `trusted_cas`. The `writ` CLI's key sits
+unencrypted on the Mac, where any agent there could read it.
+
+**kokuzo** (NixOS, root on tmpfs): `nixosModules.outpost` in this flake is the
+real home, once nixos-config enables `services.writ-outpost`. Until then,
+`kokuzo/outpost-temporary.sh` makes the same user (uid 2222) and a transient
+unit by hand; both vanish at reboot, so rerun it after one. The shell is
+`["/run/current-system/sw/bin/bash", "-l", "-c"]`, for NixOS's PATH.
+
+**Windows**: copy `writ-outpost.exe` (`GOOS=windows CGO_ENABLED=0 go build
+./cmd/writ-outpost`) and `outpost.json` (with `"password_file":
+"C:\\ProgramData\\writ\\agent-password"`) to `~\writ-install`, then run
+`windows/install.ps1` as an administrator. It makes the hidden `agent` user,
+locks `C:\ProgramData\writ` to SYSTEM and Administrators, and installs the
+`writ-outpost` service. Commands run in Windows PowerShell.

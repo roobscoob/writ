@@ -1,0 +1,9 @@
+test:
+    go vet ./...
+    go test ./...
+
+build:
+    go build -o bin/ ./cmd/...
+
+serve:
+    go run ./cmd/writ-server serve
