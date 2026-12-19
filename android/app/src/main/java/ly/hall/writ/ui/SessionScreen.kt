@@ -1,6 +1,19 @@
 package ly.hall.writ.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.flow.first
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -27,7 +40,6 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.withStyle
@@ -46,7 +58,6 @@ fun SessionScreen(prefs: Prefs, id: String, onBack: () -> Unit) {
     var session by remember { mutableStateOf<Session?>(null) }
     val events = remember { mutableStateListOf<Event>() }
     var error by remember { mutableStateOf<String?>(null) }
-    val listState = rememberLazyListState()
 
     // Load the session, then tail its events until it has ended and they're
     // all in.
@@ -70,74 +81,100 @@ fun SessionScreen(prefs: Prefs, id: String, onBack: () -> Unit) {
             }
         }
     }
-    LaunchedEffect(events.size) {
-        if (events.isNotEmpty()) listState.animateScrollToItem(events.size - 1)
-    }
 
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text(session?.machine ?: "Session") },
+                title = { Text(session?.machine ?: "Session", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") } },
             )
         },
     ) { padding ->
-        Column(Modifier.padding(padding).fillMaxSize()) {
-            val s = session
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                SelectionContainer {
-                    Text(
-                        s?.command ?: s?.subsystem ?: "",
-                        fontFamily = FontFamily.Monospace,
-                        style = MaterialTheme.typography.titleSmall,
-                    )
-                }
-                if (s != null) {
-                    val status = when {
-                        s.endedAt == null -> "running"
-                        s.exitStatus != null -> "exited ${s.exitStatus}"
-                        else -> "ended"
-                    } + (s.endReason?.takeIf { it.isNotEmpty() }?.let { " · $it" } ?: "")
-                    Text(
-                        "started ${parseTime(s.startedAt)!!.full()} · $status · from ${s.clientAddr}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
-            }
-            Transcript(events, listState)
-        }
+        SessionContent(session, events, error, Modifier.padding(padding))
     }
 }
 
 @Composable
-private fun Transcript(events: List<Event>, listState: androidx.compose.foundation.lazy.LazyListState) {
-    val dark = MaterialTheme.colorScheme.surfaceContainerHighest
-    val onDark = MaterialTheme.colorScheme.onSurface
-    val stderr = Color(0xFFE5484D)
+private fun SessionContent(s: Session?, events: List<Event>, error: String?, modifier: Modifier = Modifier) {
+    val colors = MaterialTheme.colorScheme
+    Column(modifier.fillMaxSize()) {
+        if (s == null && error == null) {
+            Centered { CircularProgressIndicator() }
+            return@Column
+        }
+        Column(
+            Modifier.fillMaxWidth().heightIn(max = 180.dp).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (s != null) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    ExitBadge(s.endedAt == null, s.exitStatus, s.endReason)
+                    Text("Started ${parseTime(s.startedAt)?.full() ?: s.startedAt}", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                }
+                SelectionContainer {
+                    Text(s.command ?: s.subsystem ?: "Interactive shell", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodyMedium)
+                }
+                if (s.clientAddr.isNotBlank()) Text("From ${s.clientAddr}", style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
+                if (s.exitStatus != null && !s.endReason.isNullOrBlank()) Text(s.endReason, style = MaterialTheme.typography.bodySmall)
+            }
+            if (error != null) Text("Reconnecting… $error", color = colors.error, style = MaterialTheme.typography.bodySmall)
+        }
+        if (s != null) Transcript(events, running = s.endedAt == null)
+    }
+}
+
+@Composable
+private fun Transcript(events: List<Event>, running: Boolean) {
+    val colors = MaterialTheme.colorScheme
+    val listState = rememberLazyListState()
+    val rows = remember(events.size) { lines(events) }
+    var follow by rememberSaveable { mutableStateOf(running) }
+    // User scrolling takes priority over incoming output. At the bottom, resume following.
+    val dragging by listState.interactionSource.collectIsDraggedAsState()
+    var userScrolled by remember { mutableStateOf(false) }
+    LaunchedEffect(dragging) {
+        if (dragging) {
+            userScrolled = true
+            follow = false
+        } else if (userScrolled) {
+            snapshotFlow { listState.isScrollInProgress }.first { !it }
+            if (!listState.canScrollForward) follow = true
+        }
+    }
+    LaunchedEffect(events.size, follow) {
+        if (follow && rows.isNotEmpty() && !listState.isScrollInProgress) {
+            listState.scrollToItem(rows.lastIndex)
+            // A single wrapped line can be taller than the viewport.
+            if (listState.canScrollForward) {
+                listState.layoutInfo.visibleItemsInfo.lastOrNull()?.let { listState.scrollBy(it.size.toFloat()) }
+            }
+        }
+    }
+    Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text("Output", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+        if (!follow && listState.canScrollForward) {
+            TextButton(onClick = { follow = true }) { Text("Jump to latest") }
+        }
+    }
     SelectionContainer(Modifier.fillMaxSize()) {
         LazyColumn(
             state = listState,
-            modifier = Modifier
-                .fillMaxSize()
-                .background(dark)
-                .padding(12.dp),
+            modifier = Modifier.fillMaxSize().background(colors.surfaceContainer).padding(16.dp),
         ) {
-            if (events.isEmpty()) {
-                item { Text("(no output yet)", color = onDark.copy(alpha = 0.5f), fontFamily = FontFamily.Monospace) }
+            if (rows.isEmpty()) {
+                item { Text(if (running) "Waiting for output…" else "No output recorded.", color = colors.onSurfaceVariant) }
             }
-            items(lines(events)) { line ->
+            items(rows) { line ->
                 Text(
                     text = buildAnnotatedString {
                         for (span in line) {
                             withStyle(
                                 SpanStyle(
                                     color = when (span.kind) {
-                                        "stderr" -> stderr
-                                        "stdin" -> onDark.copy(alpha = 0.5f)
-                                        "note" -> MaterialTheme.colorScheme.tertiary
-                                        else -> onDark
+                                        "stderr" -> colors.error
+                                        "stdin" -> colors.primary
+                                        "note" -> colors.tertiary
+                                        else -> colors.onSurface
                                     },
                                     fontStyle = if (span.kind == "note") FontStyle.Italic else FontStyle.Normal,
                                 ),
@@ -152,14 +189,14 @@ private fun Transcript(events: List<Event>, listState: androidx.compose.foundati
     }
 }
 
-private data class Span(val text: String, val kind: String)
+internal data class Span(val text: String, val kind: String)
 
 /**
  * The transcript as lines of styled spans. Events are chunks as they passed,
  * so a line can span several and a UTF-8 character can be split between two;
  * each stream is decoded continuously. Notes get lines of their own.
  */
-private fun lines(events: List<Event>): List<List<Span>> {
+internal fun lines(events: List<Event>): List<List<Span>> {
     val out = mutableListOf<List<Span>>()
     var cur = mutableListOf<Span>()
     val leftover = mutableMapOf<String, ByteArray>()

@@ -22,16 +22,15 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -39,10 +38,13 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.ExpandLess
-import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.IconButton
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
@@ -55,11 +57,13 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -103,12 +107,16 @@ fun ApproveSheet(grantId: String, mode: String, onClose: () -> Unit) {
     var state by remember(grantId) { mutableStateOf<SheetState>(SheetState.Loading) }
     var shown by remember { mutableStateOf(false) }
 
-    fun approve(g: Grant) {
+    fun approve(g: Grant, reviewedFallback: Boolean = false) {
         state = SheetState.Review(g, busy = true)
         scope.launch {
             try {
                 dismissKeyguard(activity)
-                val (lease, _) = requestedLease(g)
+                val (lease, fallback) = requestedLease(g)
+                if (fallback && !reviewedFallback) {
+                    state = SheetState.Review(g)
+                    return@launch
+                }
                 val approved = approveGrant(prefs, activity, g, g.requestedMachines, lease)
                 Notify.cancel(context, g.id)
                 view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
@@ -136,7 +144,8 @@ fun ApproveSheet(grantId: String, mode: String, onClose: () -> Unit) {
         }
     }
 
-    LaunchedEffect(grantId, mode) {
+    var retry by remember(grantId) { mutableIntStateOf(0) }
+    LaunchedEffect(grantId, mode, retry) {
         shown = true
         state = SheetState.Loading
         val g = try {
@@ -191,25 +200,19 @@ fun ApproveSheet(grantId: String, mode: String, onClose: () -> Unit) {
         AnimatedVisibility(
             visible = shown,
             enter = slideInVertically(tween(250)) { it } + fadeIn(tween(150)),
-            modifier = Modifier.align(Alignment.BottomCenter),
+            modifier = Modifier.align(Alignment.BottomCenter).statusBarsPadding(),
         ) {
             Surface(
                 shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
                 tonalElevation = 3.dp,
-                modifier = Modifier.fillMaxWidth()
-                    // Swallow taps so they don't reach the scrim.
-                    .clickable(remember { MutableInteractionSource() }, indication = null) {},
+                modifier = Modifier.widthIn(max = 520.dp).fillMaxWidth(),
             ) {
+                val sheetScroll = key(state::class) { rememberScrollState() }
                 Column(
-                    Modifier.navigationBarsPadding().imePadding().padding(horizontal = 24.dp)
-                        .padding(top = 12.dp, bottom = 20.dp),
+                    Modifier.safeDrawingPadding().verticalScroll(sheetScroll)
+                        .padding(horizontal = 24.dp, vertical = 24.dp),
                 ) {
-                    Box(
-                        Modifier.align(Alignment.CenterHorizontally).width(32.dp).height(4.dp).clip(RoundedCornerShape(2.dp))
-                            .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)),
-                    )
-                    Spacer(Modifier.height(16.dp))
                     AnimatedContent(
                         targetState = state,
                         contentKey = { it::class },
@@ -221,14 +224,17 @@ fun ApproveSheet(grantId: String, mode: String, onClose: () -> Unit) {
                                 CircularProgressIndicator()
                             }
                             is SheetState.Failed -> Message(Icons.Filled.Info, "Couldn't load the request", s.message) {
-                                TextButton(onClick = onClose) { Text("Close") }
+                                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                                    TextButton(onClick = onClose) { Text("Close") }
+                                    Button(onClick = { retry++ }) { Text("Try again") }
+                                }
                             }
                             is SheetState.Gone -> Message(Icons.Filled.Info, "Nothing to decide", s.message) {
                                 TextButton(onClick = onClose) { Text("Close") }
                             }
                             is SheetState.Review -> ReviewContent(
                                 s,
-                                onApprove = { approve(s.grant) },
+                                onApprove = { fallback -> approve(s.grant, fallback) },
                                 onDeny = { state = SheetState.Denying(s.grant) },
                                 onAdjust = {
                                     context.startActivity(
@@ -254,78 +260,132 @@ fun ApproveSheet(grantId: String, mode: String, onClose: () -> Unit) {
 }
 
 @Composable
-private fun ReviewContent(s: SheetState.Review, onApprove: () -> Unit, onDeny: () -> Unit, onAdjust: () -> Unit) {
+private fun ReviewContent(s: SheetState.Review, onApprove: (Boolean) -> Unit, onDeny: () -> Unit, onAdjust: () -> Unit) {
     val g = s.grant
-    var reasonOpen by remember(g.id) { mutableStateOf(false) }
-    val (lease, fellBack) = remember(g.id) { requestedLease(g) }
-    val asked = parseTime(g.createdAt)
-    Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+    var details by remember(g.id) { mutableStateOf(false) }
+    var reviewing by remember(g.id) { mutableStateOf(false) }
+    var now by remember(g.id) { mutableStateOf(Instant.now()) }
+    LaunchedEffect(g.id, s.busy) {
+        while (!s.busy) {
+            now = Instant.now()
+            delay(15_000)
+        }
+    }
+    val (lease, fellBack) = requestedLease(g, now)
+    val colors = MaterialTheme.colorScheme
+    val machines = g.requestedMachines
+    val broad = "*" in machines
+    var clipped by remember(g.id) { mutableStateOf(false) }
+    var targetClipped by remember(g.id) { mutableStateOf(false) }
+    val reviewScope = clipped || targetClipped || machines.size > 1
+    val duration = humanSpan(if (fellBack) FALLBACK_LEASE else Duration.between(now, lease))
+    val target = when {
+        broad -> "All machines"
+        machines.size > 1 -> "${machines.size} machines"
+        else -> machinesLabel(machines)
+    }
+    if (details) {
+        AlertDialog(
+            onDismissRequest = { details = false },
+            title = { Text("Request details") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(g.agent, style = MaterialTheme.typography.titleMedium)
+                    MachineChips(machines)
+                    Text(if (fellBack) "New duration: $duration" else "Until ${lease.clock()} · $duration")
+                    Text("The agent can extend access up to 7 days without asking again. You’ll be notified.")
+                    Text("SSH fingerprint: ${g.publicKeyFingerprint}", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                    Text(g.name, style = MaterialTheme.typography.titleMedium)
+                    Text(g.reason)
+                }
+            },
+            dismissButton = { TextButton(onClick = onAdjust, enabled = !s.busy) { Text("Adjust access") } },
+            confirmButton = {
+                if (reviewing) {
+                    Button(onClick = { details = false; onApprove(fellBack) }, enabled = !s.busy) {
+                        Text(if (fellBack) "Approve for $duration" else "Approve")
+                    }
+                } else {
+                    TextButton(onClick = { details = false }) { Text("Back") }
+                }
+            },
+        )
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(20.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             AgentAvatar(g.agent, 44.dp)
-            Column(Modifier.weight(1f)) {
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
-                    "${g.agent} wants SSH access" + (asked?.let { " · ${it.relative()}" } ?: ""),
-                    style = MaterialTheme.typography.labelLarge,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    g.agent,
+                    style = MaterialTheme.typography.titleLarge,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis,
+                    onTextLayout = { clipped = it.hasVisualOverflow },
                 )
-                Text(g.name, style = MaterialTheme.typography.titleLarge)
+                Text(
+                    "SSH to $target",
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = if (broad) colors.error else colors.onSurfaceVariant,
+                    maxLines = 2, overflow = TextOverflow.Ellipsis,
+                    onTextLayout = { targetClipped = it.hasVisualOverflow },
+                )
+            }
+            IconButton(onClick = onAdjust, enabled = !s.busy) {
+                Icon(Icons.Filled.Tune, "Adjust access", tint = colors.onSurfaceVariant)
             }
         }
-        MachineChips(g.requestedMachines)
-        Text(
-            if (fellBack) "The requested time has passed: this approves for ${humanSpan(FALLBACK_LEASE)}, until ${lease.clock()}."
-            else "For ${humanSpan(Duration.between(Instant.now(), lease))}, until ${lease.clock()}",
-            style = MaterialTheme.typography.bodyLarge,
-            color = if (fellBack) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurface,
-        )
-        Column(
-            Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable { reasonOpen = !reasonOpen }
-                .background(MaterialTheme.colorScheme.surfaceContainerHigh).padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
+        Surface(
+            onClick = { reviewing = false; details = true }, enabled = !s.busy,
+            shape = MaterialTheme.shapes.large, color = colors.surfaceContainerHigh,
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Why", style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(1f))
-                Icon(if (reasonOpen) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore, if (reasonOpen) "Less" else "More")
-            }
-            // Long reasons scroll inside the sheet rather than pushing the buttons off screen.
-            val scroll = rememberScrollState()
-            Box(if (reasonOpen) Modifier.heightIn(max = 240.dp).verticalScroll(scroll) else Modifier) {
-                QuoteBlock(g.reason, maxLines = if (reasonOpen) Int.MAX_VALUE else 3)
+            Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(g.name, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Icon(Icons.Filled.ChevronRight, "Read full request", tint = colors.onSurfaceVariant)
+                }
+                Text(g.reason, style = MaterialTheme.typography.bodyLarge, color = colors.onSurfaceVariant,
+                    maxLines = 3, overflow = TextOverflow.Ellipsis)
             }
         }
-        Text(
-            "key ${g.publicKeyFingerprint}",
-            style = MaterialTheme.typography.labelSmall,
-            fontFamily = FontFamily.Monospace,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1,
-            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-        )
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(
+                if (fellBack) "New duration: $duration" else "$duration · Until ${lease.clock()}",
+                style = MaterialTheme.typography.titleMedium,
+            )
+            if (fellBack) {
+                Text("The requested time is up or nearly over.", style = MaterialTheme.typography.bodyMedium, color = colors.error)
+            }
+            Text("The agent can extend access up to 7 days.", style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+        }
         s.error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium) }
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             OutlinedButton(
                 onClick = onDeny,
                 enabled = !s.busy,
-                modifier = Modifier.weight(1f).height(56.dp),
+                modifier = Modifier.weight(1f).heightIn(min = 56.dp),
                 colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
             ) { Text("Deny", style = MaterialTheme.typography.titleMedium) }
             Button(
-                onClick = onApprove,
+                onClick = {
+                    if (reviewScope) {
+                        reviewing = true
+                        details = true
+                    } else onApprove(fellBack)
+                },
                 enabled = !s.busy,
-                modifier = Modifier.weight(1.4f).height(56.dp),
+                modifier = Modifier.weight(1.4f).heightIn(min = 56.dp),
             ) {
                 if (s.busy) CircularProgressIndicator(Modifier.size(22.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
-                else Text("Approve", style = MaterialTheme.typography.titleMedium)
+                else Text(
+                    when {
+                        reviewScope -> "Review"
+                        fellBack -> "Approve for $duration"
+                        else -> "Approve"
+                    },
+                    style = MaterialTheme.typography.titleMedium,
+                    textAlign = TextAlign.Center,
+                )
             }
-        }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                "It can extend this up to 7 days on its own; you'll be told.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.weight(1f),
-            )
-            TextButton(onClick = onAdjust, enabled = !s.busy) { Text("Adjust…") }
         }
     }
 }
@@ -348,22 +408,23 @@ private fun DenyContent(s: SheetState.Denying, onDeny: (String) -> Unit, onBack:
         Text("Tell the agent why (optional):", style = MaterialTheme.typography.bodyMedium)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             denyChips.forEach { c ->
-                FilterChip(selected = reason == c, onClick = { reason = if (reason == c) "" else c }, label = { Text(c) })
+                FilterChip(enabled = !s.busy, selected = reason == c, onClick = { reason = if (reason == c) "" else c }, label = { Text(c) })
             }
         }
         OutlinedTextField(
             reason, { reason = it },
+            enabled = !s.busy,
             placeholder = { Text("Or type a reason") },
             modifier = Modifier.fillMaxWidth(),
             maxLines = 3,
         )
         s.error?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium) }
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            OutlinedButton(onClick = onBack, enabled = !s.busy, modifier = Modifier.weight(1f).height(56.dp)) { Text("Back") }
+            OutlinedButton(onClick = onBack, enabled = !s.busy, modifier = Modifier.weight(1f).heightIn(min = 56.dp)) { Text("Back") }
             Button(
                 onClick = { onDeny(reason.trim()) },
                 enabled = !s.busy,
-                modifier = Modifier.weight(1.4f).height(56.dp),
+                modifier = Modifier.weight(1.4f).heightIn(min = 56.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = MaterialTheme.colorScheme.error,
                     contentColor = MaterialTheme.colorScheme.onError,

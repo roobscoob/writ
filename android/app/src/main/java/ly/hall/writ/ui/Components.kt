@@ -19,6 +19,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -29,6 +32,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
@@ -61,6 +65,24 @@ fun AgentAvatar(agent: String, size: Dp = 40.dp) {
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun MachineChips(machines: List<String>, modifier: Modifier = Modifier) {
+    if (machines == listOf("*")) {
+        Surface(
+            modifier = modifier,
+            shape = MaterialTheme.shapes.medium,
+            color = MaterialTheme.colorScheme.tertiaryContainer,
+            contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+        ) {
+            Row(
+                Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(Icons.Filled.Warning, null, Modifier.size(20.dp))
+                Text("All machines", style = MaterialTheme.typography.titleSmall)
+            }
+        }
+        return
+    }
     FlowRow(modifier, horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         machines.forEach { m ->
             Surface(
@@ -69,9 +91,9 @@ fun MachineChips(machines: List<String>, modifier: Modifier = Modifier) {
                 shape = RoundedCornerShape(8.dp),
             ) {
                 Text(
-                    if (m == "*") "All machines" else m,
-                    style = MaterialTheme.typography.labelMedium,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    m,
+                    style = MaterialTheme.typography.labelLarge,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
                 )
             }
         }
@@ -83,7 +105,7 @@ fun StateBadge(state: String) {
     val (bg, fg) = stateColor(state)
     Surface(color = bg, contentColor = fg, shape = RoundedCornerShape(50)) {
         Text(
-            state,
+            state.replaceFirstChar { it.uppercase() },
             style = MaterialTheme.typography.labelMedium,
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
         )
@@ -110,8 +132,8 @@ fun QuoteBlock(text: String, modifier: Modifier = Modifier, maxLines: Int = Int.
     }
 }
 
-val Success = Color(0xFF2E9E5B)
-val Failure = Color(0xFFE5484D)
+val Success: Color
+    @Composable get() = if (MaterialTheme.colorScheme.surface.luminance() < 0.5f) Color(0xFF79D99C) else Color(0xFF146338)
 
 /** A session's outcome: running (pulsing), its exit status, or why it ended. */
 @Composable
@@ -130,9 +152,10 @@ fun ExitBadge(running: Boolean, exitStatus: Int?, endReason: String?) {
         }
         exitStatus != null -> {
             val ok = exitStatus == 0
+            val colors = MaterialTheme.colorScheme
             Surface(
-                color = (if (ok) Success else Failure).copy(alpha = 0.15f),
-                contentColor = if (ok) Success else Failure,
+                color = if (ok) Success.copy(alpha = 0.12f) else colors.errorContainer,
+                contentColor = if (ok) Success else colors.onErrorContainer,
                 shape = RoundedCornerShape(50),
             ) {
                 Text(
@@ -147,18 +170,5 @@ fun ExitBadge(running: Boolean, exitStatus: Int?, endReason: String?) {
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-    }
-}
-
-/** "30 min", "2 h", "1 h 15 min", "3 days": for how long access would last. */
-fun humanSpan(d: java.time.Duration): String {
-    val m = d.toMinutes().coerceAtLeast(1)
-    return when {
-        m < 60 -> "$m min"
-        m < 60 * 24 -> if (m % 60 == 0L) "${m / 60} h" else "${m / 60} h ${m % 60} min"
-        else -> {
-            val days = m / (60 * 24)
-            if (days == 1L) "1 day" else "$days days"
-        }
     }
 }

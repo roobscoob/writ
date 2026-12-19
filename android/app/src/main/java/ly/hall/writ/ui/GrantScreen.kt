@@ -9,11 +9,12 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -42,12 +43,13 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -102,7 +104,7 @@ fun GrantScreen(prefs: Prefs, id: String, onSession: (String) -> Unit, onBack: (
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text(grant?.agent?.let { "Request from $it" } ?: "Request") },
+                title = { Text("Request details") },
                 navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") } },
             )
         },
@@ -113,7 +115,7 @@ fun GrantScreen(prefs: Prefs, id: String, onSession: (String) -> Unit, onBack: (
                     OutlinedButton(
                         onClick = { context.startActivity(ApproveActivity.intent(context, g.id, ApproveActivity.MODE_DENY)) },
                         enabled = !busy,
-                        modifier = Modifier.weight(1f).height(52.dp),
+                        modifier = Modifier.weight(1f).heightIn(min = 52.dp),
                         colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
                     ) { Text("Deny") }
                     Button(
@@ -141,13 +143,13 @@ fun GrantScreen(prefs: Prefs, id: String, onSession: (String) -> Unit, onBack: (
                                 }
                             }
                         },
-                        modifier = Modifier.weight(1.4f).height(52.dp),
+                        modifier = Modifier.weight(1.4f).heightIn(min = 52.dp),
                     ) { Text(if (adjusted == null) "Approve" else "Approve adjusted") }
                 }
                 "active" -> BottomBar {
                     Button(
                         onClick = { revoking = true },
-                        modifier = Modifier.weight(1f).height(52.dp),
+                        modifier = Modifier.weight(1f).heightIn(min = 52.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = MaterialTheme.colorScheme.error,
                             contentColor = MaterialTheme.colorScheme.onError,
@@ -160,7 +162,10 @@ fun GrantScreen(prefs: Prefs, id: String, onSession: (String) -> Unit, onBack: (
         val g = grant
         if (g == null) {
             Column(Modifier.padding(padding).padding(16.dp)) {
-                error?.let { Text(it, color = MaterialTheme.colorScheme.error) } ?: CircularProgressIndicator()
+                error?.let {
+                    Text(it, color = MaterialTheme.colorScheme.error)
+                    TextButton(onClick = { error = null; load() }) { Text("Try again") }
+                } ?: CircularProgressIndicator()
             }
             return@Scaffold
         }
@@ -170,7 +175,12 @@ fun GrantScreen(prefs: Prefs, id: String, onSession: (String) -> Unit, onBack: (
         ) {
             Summary(g)
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-            SelectionContainer { QuoteBlock(g.reason) }
+            if (g.reason.isNotBlank()) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Reason from ${g.agent}", style = MaterialTheme.typography.titleMedium)
+                    SelectionContainer { QuoteBlock(g.reason) }
+                }
+            }
             if (g.state == "pending" || g.state == "lapsed") {
                 Adjust(g, onChange = { adjusted = it })
             }
@@ -178,10 +188,11 @@ fun GrantScreen(prefs: Prefs, id: String, onSession: (String) -> Unit, onBack: (
             if (g.certificate != null) {
                 Text("Sessions", style = MaterialTheme.typography.titleMedium)
                 if (sessions.isEmpty()) {
-                    Text("None yet.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text(if (g.state == "active") "No sessions yet." else "No sessions recorded.", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 sessions.forEach { s -> SessionRow(s) { onSession(s.id) } }
             }
+            TechnicalDetails(g)
         }
     }
 
@@ -222,19 +233,20 @@ private fun BottomBar(content: @Composable androidx.compose.foundation.layout.Ro
 private fun Summary(g: Grant) {
     Card(
         Modifier.fillMaxWidth(),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+        shape = MaterialTheme.shapes.extraLarge,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
     ) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                AgentAvatar(g.agent, 44.dp)
-                Column(Modifier.weight(1f)) {
-                    Text(g.agent, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Text(g.name, style = MaterialTheme.typography.titleLarge)
-                }
+                AgentAvatar(g.agent)
+                Text(g.agent, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
                 StateBadge(g.state)
             }
+            Text(g.name, style = MaterialTheme.typography.titleLarge)
             MachineChips(g.machines ?: g.requestedMachines)
-            Text(timeLine(g), style = MaterialTheme.typography.bodyMedium)
+            if (g.state == "active" || g.state == "pending") {
+                Text(timeLine(g).replaceFirstChar { it.uppercase() }, style = MaterialTheme.typography.bodyMedium)
+            }
         }
     }
 }
@@ -260,25 +272,56 @@ fun timeLine(g: Grant, now: Instant = Instant.now(), compact: Boolean = false): 
 
 @Composable
 private fun Details(g: Grant) {
-    val rows = buildList {
-        add("Asked" to "${machinesLabel(g.requestedMachines)} until ${parseTime(g.requestedExpiresAt)!!.short()}")
-        add("Sent" to parseTime(g.createdAt)!!.let { "${it.short()} (${it.relative()})" })
-        g.decidedAt?.let { add("Decided" to "${parseTime(it)!!.short()} by ${g.approver}") }
-        if (g.machines != null && g.expiresAt != null) {
-            val exp = parseTime(g.expiresAt)!!
-            add("Granted" to "${machinesLabel(g.machines)} until ${exp.short()} (${exp.relative()})")
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text("Activity", style = MaterialTheme.typography.titleMedium)
+        ActivityEntry("Requested", g.createdAt,
+            machinesLabel(g.requestedMachines) + (parseTime(g.requestedExpiresAt)?.let { " until ${it.clock()}" } ?: ""))
+        if (g.state == "lapsed") ActivityEntry("Lapsed without a decision", g.requestedExpiresAt)
+        g.decidedAt?.let { time ->
+            val decision = if (g.state == "denied") "Denied" else "Approved"
+            ActivityEntry(decision + (g.approver?.let { " by $it" } ?: ""), time, g.denyReason)
         }
-        g.extendableUntil?.let { parseTime(it) }?.let { add("Extendable" to "until ${it.short()}, by the agent, without asking") }
-        g.denyReason?.takeIf { it.isNotEmpty() }?.let { add("Denied" to it) }
-        g.revokedAt?.let { add("Revoked" to "${parseTime(it)!!.short()} by ${g.revokedBy}: ${g.revokeReason.orEmpty()}") }
-        add("Key" to g.publicKeyFingerprint)
-        add("ID" to g.id)
+        if (g.machines != null && g.machines != g.requestedMachines) {
+            Text("Granted: ${machinesLabel(g.machines)}", style = MaterialTheme.typography.bodyMedium)
+        }
+        if (g.state == "expired") g.expiresAt?.let { ActivityEntry("Access ended", it) }
+        g.revokedAt?.let { ActivityEntry("Revoked" + (g.revokedBy?.let { by -> " by $by" } ?: ""), it, g.revokeReason) }
     }
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        rows.forEach { (k, v) ->
-            Row {
-                Text(k, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(0.27f))
-                Text(v, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(0.73f))
+}
+
+@Composable
+private fun ActivityEntry(title: String, time: String, detail: String? = null) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+            Text(parseTime(time)?.short() ?: time, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        if (!detail.isNullOrBlank()) Text(detail, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+@Composable
+private fun TechnicalDetails(g: Grant) {
+    var open by remember(g.id) { mutableStateOf(false) }
+    Column {
+        HorizontalDivider()
+        Row(
+            Modifier.fillMaxWidth().clickable { open = !open }.padding(vertical = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("Technical details", Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+            Icon(if (open) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore, if (open) "Collapse" else "Expand")
+        }
+        AnimatedVisibility(open) {
+            SelectionContainer {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("SSH key fingerprint", style = MaterialTheme.typography.labelLarge)
+                    Text(g.publicKeyFingerprint, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                    Text("Request ID", style = MaterialTheme.typography.labelLarge)
+                    Text(g.id, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
+                    g.expiresAt?.let { parseTime(it) }?.let { Text("Lease end: ${it.full()}", style = MaterialTheme.typography.bodySmall) }
+                    g.extendableUntil?.let { parseTime(it) }?.let { Text("Extension limit: ${it.full()}", style = MaterialTheme.typography.bodySmall) }
+                }
             }
         }
     }
@@ -289,11 +332,11 @@ data class Adjusted(val machines: List<String>, val until: Instant)
 
 private data class Preset(val label: String, val until: () -> Instant?)
 
-/** Change the time or drop machines before approving; collapsed by default. */
+/** Change the time or drop machines before approving; shown immediately when arriving from Adjust access. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun Adjust(g: Grant, onChange: (Adjusted?) -> Unit) {
-    var open by remember(g.id) { mutableStateOf(false) }
+    var open by remember(g.id) { mutableStateOf(true) }
     val requested = parseTime(g.requestedExpiresAt)!!
     val presets = remember(g.id) {
         listOf(
@@ -304,14 +347,25 @@ private fun Adjust(g: Grant, onChange: (Adjusted?) -> Unit) {
             Preset("1d") { Instant.now().plus(Duration.ofDays(1)) },
         )
     }
-    val first = if (presets[0].until() != null) 0 else 2
-    var preset by remember(g.id) { mutableStateOf(first) }
+    val first = remember(g.id) { if (presets[0].until() != null) 0 else 2 }
+    var selectedUntil by remember(g.id) { mutableStateOf(presets[first].until()) }
+    LaunchedEffect(selectedUntil) {
+        val end = selectedUntil ?: return@LaunchedEffect
+        kotlinx.coroutines.delay(Duration.between(Instant.now(), end).toMillis().coerceAtLeast(0))
+        selectedUntil = null
+        onChange(Adjusted(emptyList(), end))
+    }
+    var preset by remember(g.id) { mutableIntStateOf(first) }
     val chosen = remember(g.id) { mutableStateListOf<String>().apply { addAll(g.requestedMachines) } }
 
     fun report() {
-        val changed = preset != first || chosen.toSet() != g.requestedMachines.toSet()
-        val until = presets[preset].until()
-        onChange(if (changed && until != null) Adjusted(chosen.toList(), until) else null)
+        val changed = preset != 0 || chosen.toSet() != g.requestedMachines.toSet()
+        val until = selectedUntil
+        onChange(when {
+            chosen.isEmpty() || until == null -> Adjusted(emptyList(), until ?: requested)
+            changed -> Adjusted(chosen.toList(), until)
+            else -> null
+        })
     }
 
     Card(Modifier.fillMaxWidth()) {
@@ -329,7 +383,7 @@ private fun Adjust(g: Grant, onChange: (Adjusted?) -> Unit) {
                         presets.forEachIndexed { i, p ->
                             FilterChip(
                                 selected = preset == i,
-                                onClick = { preset = i; report() },
+                                onClick = { preset = i; selectedUntil = p.until(); report() },
                                 enabled = p.until() != null,
                                 label = { Text(p.label) },
                             )
@@ -337,8 +391,10 @@ private fun Adjust(g: Grant, onChange: (Adjusted?) -> Unit) {
                     }
                     g.requestedMachines.forEach { m ->
                         Row(
-                            Modifier.fillMaxWidth().clickable(enabled = m != "*") {
-                                if (m in chosen) chosen.remove(m) else chosen.add(m)
+                            Modifier.fillMaxWidth().heightIn(min = 48.dp).toggleable(
+                                value = m in chosen, enabled = m != "*", role = Role.Checkbox,
+                            ) { checked ->
+                                if (checked) chosen.add(m) else chosen.remove(m)
                                 report()
                             },
                             verticalAlignment = Alignment.CenterVertically,
@@ -347,13 +403,19 @@ private fun Adjust(g: Grant, onChange: (Adjusted?) -> Unit) {
                             Text(if (m == "*") "All machines" else m, modifier = Modifier.padding(start = 8.dp))
                         }
                     }
-                    Text(
-                        "Approve then grants ${machinesLabel(CertBuilder.normalizeMachines(chosen.ifEmpty { listOf("*") }))}" +
-                            (presets[preset].until()?.let { " until ${it.clock()}" } ?: "") +
-                            ". The agent can extend it up to 7 days without asking; you'll be told each time.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    if (chosen.isEmpty()) {
+                        Text("Choose at least one machine to approve access.", color = MaterialTheme.colorScheme.error)
+                    } else if (selectedUntil == null) {
+                        Text("Choose a new end time.", color = MaterialTheme.colorScheme.error)
+                    } else {
+                        Text(
+                            "Access to ${machinesLabel(CertBuilder.normalizeMachines(chosen))}" +
+                                (selectedUntil?.let { " until ${it.clock()}" } ?: "") +
+                                ". The agent can extend access up to 7 days without another approval. You’ll be notified.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
             }
         }
@@ -381,7 +443,7 @@ private fun RevokeDialog(onDismiss: () -> Unit, onRevoke: (String) -> Unit) {
 
 @Composable
 private fun SessionRow(s: Session, onClick: () -> Unit) {
-    Card(Modifier.fillMaxWidth().clickable(onClick = onClick)) {
+    Card(onClick = onClick, modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(
                 s.command ?: s.subsystem ?: "(no command)",
