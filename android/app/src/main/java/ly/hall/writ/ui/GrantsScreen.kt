@@ -41,6 +41,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -51,6 +52,7 @@ import java.util.Base64
 import kotlinx.coroutines.launch
 import ly.hall.writ.data.Grant
 import ly.hall.writ.data.Prefs
+import ly.hall.writ.notify.Notify
 import ly.hall.writ.data.parseTime
 import ly.hall.writ.ssh.CaKey
 
@@ -58,6 +60,7 @@ import ly.hall.writ.ssh.CaKey
 @Composable
 fun GrantsScreen(prefs: Prefs, onOpen: (String) -> Unit, onUnpaired: () -> Unit) {
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     var tab by remember { mutableIntStateOf(0) }
     var grants by remember { mutableStateOf<List<Grant>?>(null) }
     var refreshing by remember { mutableStateOf(false) }
@@ -69,7 +72,9 @@ fun GrantsScreen(prefs: Prefs, onOpen: (String) -> Unit, onUnpaired: () -> Unit)
         scope.launch {
             refreshing = true
             try {
-                grants = prefs.api().grants(all = tab == 1)
+                val fetched = prefs.api().grants(all = tab == 1)
+                grants = fetched
+                Notify.sync(context, fetched)
                 error = null
             } catch (e: Exception) {
                 error = e.message ?: e.toString()

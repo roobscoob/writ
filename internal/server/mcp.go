@@ -343,9 +343,9 @@ func (s *Server) reportApproved(ctx context.Context, b *strings.Builder, g store
 	if len(missing) > 0 {
 		fmt.Fprintf(b, "(No host key is known yet for: %s. Don't connect to those without one.)\n", strings.Join(missing, ", "))
 	}
-	b.WriteString("\n3. Run one command per ssh invocation, as the user \"agent\":\n\n")
+	b.WriteString("\n3. Run one command per ssh invocation, as the user \"agent\". IdentitiesOnly keeps ssh from offering other keys first, which uses up the outpost's three attempts:\n\n")
 	for _, m := range machines {
-		fmt.Fprintf(b, "ssh -i <private key path> -o UserKnownHostsFile=<private key path>-known_hosts -o StrictHostKeyChecking=yes -p %d agent@%s '<command>'   # %s\n",
+		fmt.Fprintf(b, "ssh -i <private key path> -o IdentitiesOnly=yes -o UserKnownHostsFile=<private key path>-known_hosts -o StrictHostKeyChecking=yes -p %d agent@%s '<command>'   # %s\n",
 			m.Port, m.Address, m.Name)
 	}
 	b.WriteString("\nNo PTY, port forwarding, agent forwarding or sftp/scp: move files by piping them through a command (cat > file, cat file). Every command, its input and its output are recorded and shown to the approver.\n")

@@ -31,13 +31,15 @@ two processes), as the database's owner:
 sudo -u '#10001' ~/writ-build/result-writ/bin/writ-server -db /srv/writ/writ.db agent list
 ```
 
-Push notifications need a Firebase service account key in a secret, and the
-deployment pointed at it:
+Push notifications go through Firebase project `writ-ec8df` (account
+rowan@hall.ly, org hall.ly). The server reads its service account key from the
+secret `writ-fcm`, made by hand and never stored elsewhere:
 
 ```sh
-sudo k3s kubectl -n writ create secret generic writ-fcm --from-file=service-account.json=KEY.json
-# then mount it and set WRIT_FCM_SERVICE_ACCOUNT=/secrets/fcm/service-account.json
+ssh kokuzo 'sudo k3s kubectl -n writ create secret generic writ-fcm --from-file=service-account.json=/dev/stdin' < KEY.json
 ```
+
+The app's `android/app/google-services.json` is the same project's config.
 
 ## Outposts
 
@@ -64,7 +66,8 @@ unencrypted on the Mac, where any agent there could read it.
 real home, once nixos-config enables `services.writ-outpost`. Until then,
 `kokuzo/outpost-temporary.sh` makes the same user (uid 2222) and a transient
 unit by hand; both vanish at reboot, so rerun it after one. The shell is
-`["/run/current-system/sw/bin/bash", "-l", "-c"]`, for NixOS's PATH.
+`["/run/current-system/sw/bin/bash", "-c"]`: not a login shell, whose profile
+writes terminal-title escapes into every recording. The outpost sets PATH.
 
 **Windows**: copy `writ-outpost.exe` (`GOOS=windows CGO_ENABLED=0 go build
 ./cmd/writ-outpost`) and `outpost.json` (with `"password_file":

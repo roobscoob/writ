@@ -110,6 +110,7 @@ func (s *Server) handleApprove(w http.ResponseWriter, r *http.Request, a store.A
 	}
 	approval, err := s.checkApproval(r.Context(), a, g, req.Certificate)
 	if err != nil {
+		s.log.Warn("approval refused", "id", g.ID, "approver", a.Name, "err", err)
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}

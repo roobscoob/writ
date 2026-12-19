@@ -28,6 +28,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.unit.dp
@@ -124,21 +127,91 @@ private fun Transcript(events: List<Event>, listState: androidx.compose.foundati
             if (events.isEmpty()) {
                 item { Text("(no output yet)", color = onDark.copy(alpha = 0.5f), fontFamily = FontFamily.Monospace) }
             }
-            items(events, key = { it.seq }) { e ->
-                val text = String(e.bytes(), Charsets.UTF_8).trimEnd('\n')
+            items(lines(events)) { line ->
                 Text(
-                    text = if (e.kind == "stdin") "› $text" else text,
-                    fontFamily = FontFamily.Monospace,
-                    fontStyle = if (e.kind == "note") FontStyle.Italic else FontStyle.Normal,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = when (e.kind) {
-                        "stderr" -> stderr
-                        "stdin" -> onDark.copy(alpha = 0.5f)
-                        "note" -> MaterialTheme.colorScheme.tertiary
-                        else -> onDark
+                    text = buildAnnotatedString {
+                        for (span in line) {
+                            withStyle(
+                                SpanStyle(
+                                    color = when (span.kind) {
+                                        "stderr" -> stderr
+                                        "stdin" -> onDark.copy(alpha = 0.5f)
+                                        "note" -> MaterialTheme.colorScheme.tertiary
+                                        else -> onDark
+                                    },
+                                    fontStyle = if (span.kind == "note") FontStyle.Italic else FontStyle.Normal,
+                                ),
+                            ) { append(span.text) }
+                        }
                     },
+                    fontFamily = FontFamily.Monospace,
+                    style = MaterialTheme.typography.bodySmall,
                 )
             }
+        }
+    }
+}
+
+private data class Span(val text: String, val kind: String)
+
+/**
+ * The transcript as lines of styled spans. Events are chunks as they passed,
+ * so a line can span several and a UTF-8 character can be split between two;
+ * each stream is decoded continuously. Notes get lines of their own.
+ */
+private fun lines(events: List<Event>): List<List<Span>> {
+    val out = mutableListOf<List<Span>>()
+    var cur = mutableListOf<Span>()
+    val leftover = mutableMapOf<String, ByteArray>()
+    fun endLine() {
+        out += cur
+        cur = mutableListOf()
+    }
+    for (e in events) {
+        if (e.kind == "note" && cur.isNotEmpty()) endLine()
+        val bytes = (leftover[e.kind] ?: ByteArray(0)) + e.bytes()
+        val cut = completeUtf8(bytes)
+        leftover[e.kind] = bytes.copyOfRange(cut, bytes.size)
+        val text = visible(String(bytes, 0, cut, Charsets.UTF_8))
+        text.split('\n').forEachIndexed { i, part ->
+            if (i > 0) endLine()
+            if (part.isNotEmpty()) cur += Span(part, e.kind)
+        }
+        if (e.kind == "note" && cur.isNotEmpty()) endLine()
+    }
+    if (cur.isNotEmpty()) out += cur
+    return out
+}
+
+/** How much of b is whole UTF-8 characters: an incomplete one at the end waits for the next chunk. */
+private fun completeUtf8(b: ByteArray): Int {
+    for (back in 1..minOf(3, b.size)) {
+        val x = b[b.size - back].toInt() and 0xFF
+        if (x and 0xC0 == 0x80) continue // continuation byte
+        val need = when {
+            x and 0xE0 == 0xC0 -> 2
+            x and 0xF0 == 0xE0 -> 3
+            x and 0xF8 == 0xF0 -> 4
+            else -> 1
+        }
+        return if (need > back) b.size - back else b.size
+    }
+    return b.size
+}
+
+/**
+ * Control characters made visible (␛, ␍, ␇...): they'd otherwise draw as
+ * nothing, and an agent could use them to hide output from you. CRLF is just
+ * a line break.
+ */
+private fun visible(s: String): String = buildString {
+    for ((i, c) in s.withIndex()) {
+        when {
+            c == '\r' && s.getOrNull(i + 1) == '\n' -> {}
+            c == '\n' || c == '\t' -> append(c)
+            c.code < 0x20 -> append((0x2400 + c.code).toChar())
+            c.code == 0x7F -> append('\u2421')
+            else -> append(c)
         }
     }
 }

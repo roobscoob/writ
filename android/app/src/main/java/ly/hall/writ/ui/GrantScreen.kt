@@ -55,6 +55,7 @@ import ly.hall.writ.data.Grant
 import ly.hall.writ.data.Prefs
 import ly.hall.writ.data.Session
 import ly.hall.writ.data.parseTime
+import ly.hall.writ.notify.Notify
 import ly.hall.writ.ssh.CaKey
 import ly.hall.writ.ssh.CertBuilder
 import ly.hall.writ.ssh.SigningCancelled
@@ -64,6 +65,7 @@ import ly.hall.writ.ssh.SshPublicKey
 @Composable
 fun GrantScreen(prefs: Prefs, id: String, onSession: (String) -> Unit, onBack: () -> Unit) {
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
     var grant by remember { mutableStateOf<Grant?>(null) }
     var sessions by remember { mutableStateOf<List<Session>>(emptyList()) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -73,6 +75,8 @@ fun GrantScreen(prefs: Prefs, id: String, onSession: (String) -> Unit, onBack: (
             try {
                 val g = prefs.api().grant(id)
                 grant = g
+                // Decided, here or elsewhere: nothing's waiting any more.
+                if (g.state != "pending") Notify.cancel(context, g.id)
                 sessions = if (g.certificate != null) prefs.api().sessions(id) else emptyList()
                 error = null
             } catch (e: Exception) {
@@ -114,7 +118,11 @@ fun GrantScreen(prefs: Prefs, id: String, onSession: (String) -> Unit, onBack: (
                 }
             }
             when (g.state) {
-                "pending", "lapsed" -> Decide(prefs, g, onDecided = { grant = it; load() }, onError = { error = it })
+                "pending", "lapsed" -> Decide(
+                    prefs, g,
+                    onDecided = { grant = it; Notify.cancel(context, it.id); load() },
+                    onError = { error = it },
+                )
                 "active" -> Revoke(prefs, g, onRevoked = { grant = it; load() }, onError = { error = it })
             }
             if (g.certificate != null) {

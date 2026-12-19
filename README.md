@@ -123,8 +123,8 @@ Deploying: see `deploy/README.md`.
 
 ## Next
 
-- Push notifications: needs a Firebase project (`google-services.json` for the
-  app, a service account key for the server).
-- kokuzo's outpost into nixos-config (`nixosModules.outpost`).
+- kokuzo's outpost into nixos-config (`nixosModules.outpost`,
+  eepy-engineering/nixos-config#2); until then it's a transient unit that a
+  reboot undoes.
 - Spool events to disk when the server is unreachable, rather than killing
   the session after 30 seconds.

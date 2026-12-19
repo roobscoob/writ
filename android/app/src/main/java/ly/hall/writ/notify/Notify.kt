@@ -1,6 +1,7 @@
 package ly.hall.writ.notify
 
 import android.Manifest
+import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -24,46 +25,119 @@ import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.tasks.await
 import ly.hall.writ.BuildConfig
 import ly.hall.writ.MainActivity
 import ly.hall.writ.R
+import ly.hall.writ.data.Grant
 import ly.hall.writ.data.Prefs
+import ly.hall.writ.data.parseTime
+import ly.hall.writ.ui.machinesLabel
+import ly.hall.writ.ui.short
 
 object Notify {
-    const val CHANNEL = "requests"
+    // A new channel: once made, a channel's importance and alerts can't be
+    // changed from the app.
+    const val CHANNEL = "requests-waiting"
+    private const val OLD_CHANNELS = "requests"
     const val EXTRA_GRANT = "grant_id"
     private const val TAG = "writ"
 
+    // Notifications are told apart by tag, the grant ID; the ID is constant.
+    private const val ID = 1
+
     fun createChannel(context: Context) {
-        val channel = NotificationChannel(CHANNEL, "Access requests", NotificationManager.IMPORTANCE_HIGH).apply {
-            description = "An agent is asking for SSH access"
+        val nm = context.getSystemService(NotificationManager::class.java)
+        nm.deleteNotificationChannel(OLD_CHANNELS)
+        val channel = NotificationChannel(CHANNEL, "Agents waiting on you", NotificationManager.IMPORTANCE_HIGH).apply {
+            description = "An agent is blocked until you approve or deny its request for SSH access"
+            enableVibration(true)
+            vibrationPattern = longArrayOf(0, 300, 150, 300, 150, 600)
+            enableLights(true)
+            lockscreenVisibility = Notification.VISIBILITY_PRIVATE
+            // Only takes effect if you also let the channel override Do Not
+            // Disturb in the system settings.
+            setBypassDnd(true)
         }
-        context.getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+        nm.createNotificationChannel(channel)
     }
 
-    fun grantRequested(context: Context, grantId: String, title: String, body: String) {
+    /**
+     * Shows a pending request, pinned until it's decided: tapping it opens the
+     * request without clearing it. alert makes it sound and vibrate; updates
+     * to one already shown don't.
+     */
+    fun show(context: Context, g: Grant, alert: Boolean) {
+        val until = parseTime(g.requestedExpiresAt)?.short()
+        post(
+            context, g.id,
+            title = "${g.agent} is waiting on you",
+            text = g.name,
+            detail = "${g.name}\n${machinesLabel(g.requestedMachines)}" + (until?.let { ", until $it" } ?: ""),
+            since = parseTime(g.createdAt)?.toEpochMilli(),
+            alert = alert,
+        )
+    }
+
+    /** As show, for a push whose grant couldn't be fetched. */
+    fun showUnfetched(context: Context, grantId: String, title: String, text: String) =
+        post(context, grantId, title, text, text, since = null, alert = true)
+
+    private fun post(context: Context, grantId: String, title: String, text: String, detail: String, since: Long?, alert: Boolean) {
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
         ) return
         val intent = Intent(context, MainActivity::class.java)
             .setFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
             .putExtra(EXTRA_GRANT, grantId)
-        val pending = PendingIntent.getActivity(
+        val open = PendingIntent.getActivity(
             context, grantId.hashCode(), intent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        val notification = NotificationCompat.Builder(context, CHANNEL)
+        val hidden = NotificationCompat.Builder(context, CHANNEL)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle("An agent is waiting on you")
+            .setContentText("Unlock to review its request for SSH access")
+            .build()
+        val builder = NotificationCompat.Builder(context, CHANNEL)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(title)
-            .setContentText(body)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(body))
-            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setAutoCancel(true)
-            .setContentIntent(pending)
-            .build()
-        NotificationManagerCompat.from(context).notify(grantId.hashCode(), notification)
+            .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(detail))
+            .setCategory(NotificationCompat.CATEGORY_REMINDER)
+            .setPriority(NotificationCompat.PRIORITY_MAX)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(hidden)
+            .setOngoing(true)
+            .setAutoCancel(false)
+            .setOnlyAlertOnce(!alert)
+            .setContentIntent(open)
+            .addAction(0, "Review", open)
+        if (since != null) {
+            // Counts up from the request: how long the agent has been waiting.
+            builder.setWhen(since).setShowWhen(true).setUsesChronometer(true)
+        }
+        NotificationManagerCompat.from(context).notify(grantId, ID, builder.build())
+    }
+
+    fun cancel(context: Context, grantId: String) = NotificationManagerCompat.from(context).cancel(grantId, ID)
+
+    /**
+     * Makes the notifications match the requests: every pending one shown
+     * (alerting for ones not seen before), every other one cleared. grants
+     * must include every pending grant.
+     */
+    fun sync(context: Context, grants: List<Grant>) {
+        val pending = grants.filter { it.state == "pending" }
+        val fresh = Prefs(context).newlyNotified(pending.map { it.id }).toSet()
+        for (g in pending) show(context, g, alert = g.id in fresh)
+        val ids = pending.map { it.id }.toSet()
+        val nm = context.getSystemService(NotificationManager::class.java)
+        for (n in nm.activeNotifications) {
+            if (n.tag != null && n.tag !in ids) nm.cancel(n.tag, n.id)
+        }
     }
 
     /** Polling, as a backstop for push (or instead of it, without Firebase). */
@@ -99,12 +173,8 @@ class PollWorker(context: Context, params: WorkerParameters) : CoroutineWorker(c
     override suspend fun doWork(): Result {
         val prefs = Prefs(applicationContext)
         if (!prefs.paired) return Result.success()
-        val pending = runCatching { prefs.api().grants(all = false) }.getOrElse { return Result.retry() }
-            .filter { it.state == "pending" }
-        val fresh = prefs.newlyNotified(pending.map { it.id }).toSet()
-        for (g in pending.filter { it.id in fresh }) {
-            Notify.grantRequested(applicationContext, g.id, "${g.agent} wants SSH access", g.name)
-        }
+        val open = runCatching { prefs.api().grants(all = false) }.getOrElse { return Result.retry() }
+        Notify.sync(applicationContext, open)
         return Result.success()
     }
 }
@@ -122,11 +192,14 @@ class PushService : FirebaseMessagingService() {
         val data = message.data
         if (data["type"] != "grant_requested") return
         val id = data["grant_id"] ?: return
-        Prefs(this).markNotified(id)
-        Notify.grantRequested(
-            this, id,
-            data["title"] ?: "SSH access requested",
-            data["body"] ?: "Open writ to review it.",
-        )
+        val prefs = Prefs(this)
+        prefs.markNotified(id)
+        // The push carries only the ID; the details come over the tailnet.
+        val g = runBlocking { withTimeoutOrNull(10_000) { runCatching { prefs.api().grant(id) }.getOrNull() } }
+        if (g != null) {
+            if (g.state == "pending") Notify.show(this, g, alert = true)
+        } else {
+            Notify.showUnfetched(this, id, data["title"] ?: "An agent is waiting on you", data["body"] ?: "Open writ to review it.")
+        }
     }
 }

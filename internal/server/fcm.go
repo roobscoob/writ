@@ -52,21 +52,30 @@ func (f *FCM) GrantRequested(_ context.Context, g store.Grant) {
 			f.log.Error("push: listing approvers", "err", err)
 			return
 		}
+		sent := 0
 		for _, a := range approvers {
 			if a.PushToken == "" || !a.RevokedAt.IsZero() {
 				continue
 			}
-			if err := f.send(ctx, a.PushToken, g); err != nil {
+			sent++
+			name, err := f.send(ctx, a.PushToken, g)
+			if err != nil {
 				f.log.Error("push failed", "approver", a.Name, "grant", g.ID, "err", err)
+				continue
 			}
+			f.log.Info("pushed", "approver", a.Name, "grant", g.ID, "message", name)
+		}
+		if sent == 0 {
+			f.log.Warn("no approver has a push token", "grant", g.ID)
 		}
 	}()
 }
 
-func (f *FCM) send(ctx context.Context, deviceToken string, g store.Grant) error {
+// send pushes to one device and returns FCM's name for the message.
+func (f *FCM) send(ctx context.Context, deviceToken string, g store.Grant) (string, error) {
 	token, err := f.tokens.Token()
 	if err != nil {
-		return err
+		return "", err
 	}
 	body, _ := json.Marshal(map[string]any{"message": map[string]any{
 		"token": deviceToken,
@@ -81,20 +90,24 @@ func (f *FCM) send(ctx context.Context, deviceToken string, g store.Grant) error
 	req, err := http.NewRequestWithContext(ctx, "POST",
 		"https://fcm.googleapis.com/v1/projects/"+f.project+"/messages:send", bytes.NewReader(body))
 	if err != nil {
-		return err
+		return "", err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	token.SetAuthHeader(req)
 	resp, err := f.http.Do(req)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer resp.Body.Close()
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode >= 300 {
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return fmt.Errorf("%s: %s", resp.Status, msg)
+		return "", fmt.Errorf("%s: %s", resp.Status, respBody)
 	}
-	return nil
+	var out struct {
+		Name string `json:"name"`
+	}
+	json.Unmarshal(respBody, &out)
+	return out.Name, nil
 }
 
 // bothNotifiers logs and pushes.

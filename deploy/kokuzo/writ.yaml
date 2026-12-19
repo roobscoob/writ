@@ -69,11 +69,20 @@ spec:
           image: kokuzo.tailc38f.ts.net/writ-server:TAG
           ports:
             - containerPort: 8080
+          env:
+            # Push notifications: the Firebase (project writ-ec8df) service
+            # account key, made by hand:
+            #   kubectl -n writ create secret generic writ-fcm --from-file=service-account.json=KEY.json
+            - name: WRIT_FCM_SERVICE_ACCOUNT
+              value: /secrets/fcm/service-account.json
           volumeMounts:
             - name: data
               mountPath: /data
             - name: tmp
               mountPath: /tmp
+            - name: fcm
+              mountPath: /secrets/fcm
+              readOnly: true
           readinessProbe:
             httpGet:
               path: /healthz
@@ -100,6 +109,9 @@ spec:
             claimName: writ-data
         - name: tmp
           emptyDir: {}
+        - name: fcm
+          secret:
+            secretName: writ-fcm
 ---
 apiVersion: v1
 kind: Service

@@ -1,5 +1,6 @@
 # Installs (or updates) writ-outpost as a Windows service, from
-# ~\writ-install\{writ-outpost.exe,outpost.json}. Run as an administrator.
+# ~\writ-install\{writ-outpost.exe,outpost.json}; an update can leave out
+# outpost.json. Run as an administrator.
 #
 # Commands run as the local account "agent", a standard user whose random
 # password only the outpost (running as SYSTEM) can read.
@@ -28,10 +29,17 @@ if (-not (Get-LocalUser -Name agent -ErrorAction SilentlyContinue)) {
     New-ItemProperty -Force -Path $userList -Name agent -Value 0 -PropertyType DWord | Out-Null
 }
 
+# Each command's script, readable but not writable by agent: what runs is
+# what was recorded.
+$run = 'C:\ProgramData\writ-run'
+New-Item -ItemType Directory -Force $run | Out-Null
+icacls $run /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' 'agent:(OI)(CI)RX' | Out-Null
+
 $service = Get-Service writ-outpost -ErrorAction SilentlyContinue
 if ($service) { Stop-Service writ-outpost }
 Copy-Item "$src\writ-outpost.exe" "$bin\writ-outpost.exe" -Force
-Copy-Item "$src\outpost.json" "$data\outpost.json" -Force
+# An update may bring just the binary and keep the config in place.
+if (Test-Path "$src\outpost.json") { Copy-Item "$src\outpost.json" "$data\outpost.json" -Force }
 if (-not $service) {
     $cmd = '"{0}\writ-outpost.exe" -config "{1}\outpost.json" -log "{1}\outpost.log"' -f $bin, $data
     New-Service -Name writ-outpost -DisplayName 'writ outpost' -StartupType Automatic -BinaryPathName $cmd | Out-Null

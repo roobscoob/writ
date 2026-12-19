@@ -1,13 +1,14 @@
 package outpost
 
 import (
-	"encoding/base64"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
-	"unicode/utf16"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -74,20 +75,22 @@ func logonUser(user, password string) (windows.Token, error) {
 	return token, nil
 }
 
-// powershellCommand runs command in Windows PowerShell with UTF-8 output.
-// -EncodedCommand sidesteps command-line quoting entirely.
-func powershellCommand(command string) []string {
-	script := "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\n$OutputEncoding = [Console]::OutputEncoding\n" + command
-	u := utf16.Encode([]rune(script))
-	b := make([]byte, 2*len(u))
-	for i, c := range u {
-		b[2*i], b[2*i+1] = byte(c), byte(c>>8)
+// writeScript puts command in a PowerShell script in dir, which the agent
+// user can read but not write: what runs is what was recorded. It's run with
+// -File because -EncodedCommand and -Command - turn PowerShell's error and
+// progress output into CLIXML.
+func writeScript(dir, command string) (string, error) {
+	name := make([]byte, 12)
+	if _, err := rand.Read(name); err != nil {
+		return "", err
 	}
-	return []string{
-		`C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`,
-		"-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-		"-EncodedCommand", base64.StdEncoding.EncodeToString(b),
-	}
+	path := filepath.Join(dir, hex.EncodeToString(name)+".ps1")
+	script := "\uFEFF" + // a BOM, or Windows PowerShell reads it as ANSI
+		"[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)\r\n" +
+		"$OutputEncoding = [Console]::OutputEncoding\r\n" +
+		"$ProgressPreference = 'SilentlyContinue'\r\n" +
+		command + "\r\n"
+	return path, os.WriteFile(path, []byte(script), 0o644)
 }
 
 // newProc logs the agent user on with its password and runs command as it,
@@ -125,8 +128,17 @@ func (o *Outpost) newProc(command string, env []string) (*proc, error) {
 		return nil, err
 	}
 
-	args := powershellCommand(command)
-	cmd := exec.Command(args[0], args[1:]...)
+	script, err := writeScript(o.cfg.ScriptDir, command)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if !ok {
+			os.Remove(script)
+		}
+	}()
+	cmd := exec.Command(`C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`,
+		"-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", script)
 	cmd.Dir = profile
 	cmd.Env = append(userEnv, env...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
@@ -167,6 +179,7 @@ func (o *Outpost) newProc(command string, env []string) (*proc, error) {
 			windows.CloseHandle(job)
 			unload()
 			token.Close()
+			os.Remove(script)
 		},
 	}, nil
 }

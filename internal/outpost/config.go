@@ -42,13 +42,15 @@ type Config struct {
 	// User is the local account commands run as.
 	User string `json:"user"`
 	// Shell runs a command: the command is appended as the last argument.
-	// On Windows the command is passed to PowerShell as -EncodedCommand and
-	// Shell is ignored.
+	// On Windows commands run in Windows PowerShell and Shell is ignored.
 	Shell []string `json:"shell,omitempty"`
 	// Path is PATH for commands (not Windows).
 	Path string `json:"path,omitempty"`
 	// PasswordFile holds User's password, for logging it on (Windows only).
 	PasswordFile string `json:"password_file,omitempty"`
+	// ScriptDir holds each command's script while it runs (Windows only).
+	// User must be able to read it and not write it.
+	ScriptDir string `json:"script_dir,omitempty"`
 }
 
 func LoadConfig(path string) (*Config, error) {
@@ -93,8 +95,13 @@ func LoadConfig(path string) (*Config, error) {
 	if _, err := c.cas(); err != nil {
 		return nil, err
 	}
-	if runtime.GOOS == "windows" && c.PasswordFile == "" {
-		return nil, errors.New("password_file is required on Windows")
+	if runtime.GOOS == "windows" {
+		if c.PasswordFile == "" {
+			return nil, errors.New("password_file is required on Windows")
+		}
+		if c.ScriptDir == "" {
+			c.ScriptDir = `C:\ProgramData\writ-run`
+		}
 	}
 	return &c, nil
 }
