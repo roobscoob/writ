@@ -58,11 +58,33 @@ CAs are RSA-4096 for now.
   waits up to `wait_seconds` (default 50) for a decision, sending progress
   notifications while it waits, then reports `pending` with the grant ID.
 - `check_ssh_request(id, wait_seconds?)`: keep waiting, or read the outcome.
+- `extend_ssh_access(id, expires_at | duration, reason)`: move the end of an
+  active grant, with no approval needed, up to the certificate's own expiry. The
+  phone signs certificates for 7 days and sends the lease the approver chose,
+  so an agent can extend up to 7 days; the approver gets a push each time and
+  can revoke. Outposts and the relay enforce the lease through the server.
   Once approved it returns the certificate, known_hosts lines and the ssh
   command per machine.
 
 An agent may have at most 3 undecided requests and ask for at most 7 days
 (`-max-duration`). Approvers can sign up to 30 days.
+
+## History API
+
+Every request and session, by every agent, with full transcripts. It's on both
+the tailnet and the public endpoint, for agents: authenticate with an agent
+token, or with a read-only ticket that lasts an hour, from the MCP tool
+`get_history_access`. An agent in a sandbox (claude.ai) never sees its
+connector's token, but can curl with a ticket.
+
+```
+GET /api/history/sessions?machine=&agent=&before=&limit=   newest first
+GET /api/history/sessions/{id}[?format=text]               events (text, or base64 if binary), or a plain transcript
+GET /api/history/grants?machine=&agent=&before=&limit=      requests: reasons, decisions
+GET /api/history/grants/{id}                                one request and its sessions
+```
+
+Lists return `next_before` when there's more; pass it as `before`.
 
 ## Approver API
 
@@ -97,6 +119,39 @@ go run ./cmd/writ show <id>
 go run ./cmd/writ approve [-for 1h] [-machines kokuzo] <id>
 go run ./cmd/writ deny <id> only the journal, not a shell
 ```
+
+## Agents off the tailnet (claude.ai)
+
+A cloud sandbox like claude.ai's has a shell but no route to the tailnet:
+just HTTPS, through a proxy, to domains you allow. So writ-server has a second,
+public listener (`-public-listen`, `-public-url`; in the image 0.0.0.0:8081 and
+https://writ-mcp.hall.ly, behind a Cloudflare tunnel) serving only:
+
+- `/mcp`, the same MCP endpoint;
+- `/ssh/{machine}`: a WebSocket relay to that machine's outpost. It opens
+  only with a relay ticket (`Authorization: Bearer writ_relay_<grant>_<hmac>`,
+  an HMAC of the grant ID under a key kept in the database) for an active
+  grant covering the machine. It closes as soon as the grant is revoked or
+  expires. It carries SSH, so it sees only ciphertext: the outpost still checks
+  the phone-signed certificate and records everything. Outposts report the
+  address to dial in their hello (`listen`), since the server can't resolve
+  tailnet names;
+- `/dl/writ-proxy.py`: an ssh ProxyCommand (Python, standard library only)
+  that speaks that WebSocket over HTTPS, through `HTTPS_PROXY` with CONNECT,
+  trusting `SSL_CERT_FILE` for an intercepting proxy;
+- `/dl/ssh`, `/dl/ssh-keygen`: static OpenSSH 10.6 (x86_64 Linux, musl) for
+  sandboxes whose ssh is missing or predates ML-KEM (9.9).
+
+The approver and outpost APIs stay on the tailnet listener. When a grant is
+approved, the agent gets the ticket and the exact commands, e.g.:
+
+```sh
+export WRIT_RELAY_TICKET=writ_relay_...
+ssh -i KEY -o IdentitiesOnly=yes -o HostKeyAlias=kokuzo -o UserKnownHostsFile=KEY-known_hosts-relay \
+  -o StrictHostKeyChecking=yes -o ProxyCommand="python3 /tmp/writ/writ-proxy.py kokuzo" agent@kokuzo 'uptime'
+```
+
+The sandbox needs writ-mcp.hall.ly on its list of allowed domains.
 
 ## Outpost
 

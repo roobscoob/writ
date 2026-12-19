@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -58,8 +59,15 @@ func (s *Server) handleOutpostHello(w http.ResponseWriter, r *http.Request, m st
 		writeError(w, http.StatusBadRequest, "address and port are required")
 		return
 	}
+	if req.Listen != "" {
+		host, _, err := net.SplitHostPort(req.Listen)
+		if err != nil || net.ParseIP(host) == nil || net.ParseIP(host).IsUnspecified() {
+			writeError(w, http.StatusBadRequest, "listen must be an ip:port the server can dial")
+			return
+		}
+	}
 	hostKey := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(key)))
-	if err := s.store.OutpostHello(r.Context(), m.Name, req.Address, req.Port, hostKey); err != nil {
+	if err := s.store.OutpostHello(r.Context(), m.Name, req.Address, req.Port, hostKey, req.Listen); err != nil {
 		s.internalError(w, err)
 		return
 	}
@@ -173,7 +181,11 @@ func (s *Server) handleEndSession(w http.ResponseWriter, r *http.Request, m stor
 		return
 	}
 	s.hub.notify("session:" + sess.ID)
-	s.log.Info("session ended", "id", sess.ID, "machine", m.Name, "exit", req.ExitStatus, "reason", req.Reason)
+	exit := "none"
+	if req.ExitStatus != nil {
+		exit = strconv.Itoa(*req.ExitStatus)
+	}
+	s.log.Info("session ended", "id", sess.ID, "machine", m.Name, "exit", exit, "reason", req.Reason)
 	w.WriteHeader(http.StatusNoContent)
 }
 

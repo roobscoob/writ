@@ -10,6 +10,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"strconv"
 	"strings"
 	"time"
 
@@ -261,12 +263,25 @@ func (s *Store) SetPushToken(ctx context.Context, approverID int64, token string
 // --- machines ---
 
 type Machine struct {
-	Name       string
-	Address    string
-	Port       int
-	HostKey    string // authorized_keys form; empty until the outpost enrolls
-	CreatedAt  time.Time
-	LastSeenAt time.Time
+	Name     string
+	Address  string
+	Port     int
+	HostKey  string // authorized_keys form; empty until the outpost enrolls
+	DialAddr string // host:port the server can reach the outpost at; may be empty
+	// Description says what the machine is and what its owner calls it
+	// ("my desktop"), so agents can tell which one is meant.
+	Description string
+	CreatedAt   time.Time
+	LastSeenAt  time.Time
+}
+
+// Dial is where to connect to the machine's outpost: what it reported, else
+// its address and port.
+func (m Machine) Dial() string {
+	if m.DialAddr != "" {
+		return m.DialAddr
+	}
+	return net.JoinHostPort(m.Address, strconv.Itoa(m.Port))
 }
 
 // PutMachine adds a machine or updates its address, port and host key.
@@ -279,26 +294,46 @@ func (s *Store) PutMachine(ctx context.Context, m Machine) error {
 	return err
 }
 
+const machineColumns = `name, address, port, host_key, dial_addr, description, created_at, last_seen_at`
+
+func scanMachine(row interface{ Scan(...any) error }) (Machine, error) {
+	var m Machine
+	var hostKey, dial, desc sql.NullString
+	var created int64
+	var seen sql.NullInt64
+	err := row.Scan(&m.Name, &m.Address, &m.Port, &hostKey, &dial, &desc, &created, &seen)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Machine{}, ErrNotFound
+	}
+	m.HostKey, m.DialAddr, m.Description = hostKey.String, dial.String, desc.String
+	m.CreatedAt, m.LastSeenAt = time.Unix(created, 0), fromUnix(seen)
+	return m, err
+}
+
 func (s *Store) ListMachines(ctx context.Context) ([]Machine, error) {
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT name, address, port, host_key, created_at, last_seen_at FROM machines ORDER BY name`)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+machineColumns+` FROM machines ORDER BY name`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []Machine
 	for rows.Next() {
-		var m Machine
-		var hostKey sql.NullString
-		var created int64
-		var seen sql.NullInt64
-		if err := rows.Scan(&m.Name, &m.Address, &m.Port, &hostKey, &created, &seen); err != nil {
+		m, err := scanMachine(rows)
+		if err != nil {
 			return nil, err
 		}
-		m.HostKey, m.CreatedAt, m.LastSeenAt = hostKey.String, time.Unix(created, 0), fromUnix(seen)
 		out = append(out, m)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) Machine(ctx context.Context, name string) (Machine, error) {
+	return scanMachine(s.db.QueryRowContext(ctx, `SELECT `+machineColumns+` FROM machines WHERE name = ?`, name))
+}
+
+func (s *Store) SetMachineDescription(ctx context.Context, name, description string) error {
+	return s.expectOne(s.db.ExecContext(ctx,
+		`UPDATE machines SET description = ? WHERE name = ?`, nullString(strings.TrimSpace(description)), name))
 }
 
 func (s *Store) RemoveMachine(ctx context.Context, name string) error {
@@ -349,11 +384,14 @@ type Grant struct {
 	ApproverName string
 	DenyReason   string
 
-	// What the approver signed.
-	Certificate string
-	Machines    []string
-	ValidAfter  time.Time
-	ExpiresAt   time.Time
+	// What the approver signed. ExpiresAt is when access ends: the lease,
+	// which the agent can extend up to CertExpiresAt, the certificate's own
+	// expiry.
+	Certificate   string
+	Machines      []string
+	ValidAfter    time.Time
+	ExpiresAt     time.Time
+	CertExpiresAt time.Time
 
 	RevokedAt     time.Time
 	RevokedByName string
@@ -407,7 +445,7 @@ const grantQuery = `
 SELECT g.serial, g.id, g.agent_id, a.name, g.name, g.reason, g.public_key,
 	g.requested_machines, g.requested_expires_at, g.created_at,
 	g.status, g.decided_at, g.approver_id, ap.name, g.deny_reason,
-	g.certificate, g.machines, g.valid_after, g.expires_at,
+	g.certificate, g.machines, g.valid_after, g.expires_at, g.lease_until,
 	g.revoked_at, rb.name, g.revoke_reason
 FROM grants g
 JOIN agents a ON a.id = g.agent_id
@@ -418,12 +456,12 @@ func scanGrant(row interface{ Scan(...any) error }) (Grant, error) {
 	var g Grant
 	var reqMachines string
 	var reqExpires, created int64
-	var decided, approverID, validAfter, expires, revoked sql.NullInt64
+	var decided, approverID, validAfter, expires, lease, revoked sql.NullInt64
 	var approverName, denyReason, cert, machines, revokedBy, revokeReason sql.NullString
 	err := row.Scan(&g.Serial, &g.ID, &g.AgentID, &g.AgentName, &g.Name, &g.Reason, &g.PublicKey,
 		&reqMachines, &reqExpires, &created,
 		&g.Status, &decided, &approverID, &approverName, &denyReason,
-		&cert, &machines, &validAfter, &expires,
+		&cert, &machines, &validAfter, &expires, &lease,
 		&revoked, &revokedBy, &revokeReason)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Grant{}, ErrNotFound
@@ -441,7 +479,11 @@ func scanGrant(row interface{ Scan(...any) error }) (Grant, error) {
 	}
 	g.RequestedExpiresAt, g.CreatedAt = time.Unix(reqExpires, 0), time.Unix(created, 0)
 	g.DecidedAt, g.ApproverID, g.ApproverName, g.DenyReason = fromUnix(decided), approverID.Int64, approverName.String, denyReason.String
-	g.Certificate, g.ValidAfter, g.ExpiresAt = cert.String, fromUnix(validAfter), fromUnix(expires)
+	g.Certificate, g.ValidAfter, g.CertExpiresAt = cert.String, fromUnix(validAfter), fromUnix(expires)
+	g.ExpiresAt = g.CertExpiresAt
+	if lease.Valid {
+		g.ExpiresAt = time.Unix(lease.Int64, 0)
+	}
 	g.RevokedAt, g.RevokedByName, g.RevokeReason = fromUnix(revoked), revokedBy.String, revokeReason.String
 	return g, nil
 }
@@ -482,7 +524,8 @@ type Approval struct {
 	Certificate string
 	Machines    []string
 	ValidAfter  time.Time
-	ExpiresAt   time.Time
+	ExpiresAt   time.Time // the certificate's expiry: the ceiling
+	LeaseUntil  time.Time // when access ends; zero means ExpiresAt
 }
 
 // ApproveGrant records an approval of a pending grant.
@@ -491,11 +534,52 @@ func (s *Store) ApproveGrant(ctx context.Context, id string, a Approval) error {
 	if err != nil {
 		return err
 	}
+	lease := a.LeaseUntil
+	if lease.IsZero() {
+		lease = a.ExpiresAt
+	}
 	return s.changeGrant(ctx, id, StatusPending, `
 		UPDATE grants SET status = 'approved', decided_at = ?, approver_id = ?, certificate = ?,
-			machines = ?, valid_after = ?, expires_at = ?
+			machines = ?, valid_after = ?, expires_at = ?, lease_until = ?
 		WHERE id = ? AND status = 'pending'`,
-		unix(s.now()), a.ApproverID, a.Certificate, string(machines), unix(a.ValidAfter), unix(a.ExpiresAt), id)
+		unix(s.now()), a.ApproverID, a.Certificate, string(machines), unix(a.ValidAfter), unix(a.ExpiresAt), unix(lease), id)
+}
+
+// ErrBeyondCeiling means a lease can't move past its certificate's expiry.
+var ErrBeyondCeiling = errors.New("beyond the certificate's expiry")
+
+// ExtendGrant moves an active grant's lease to until, which must be in the
+// future and no later than its certificate's expiry, and records the change.
+// It returns the old lease.
+func (s *Store) ExtendGrant(ctx context.Context, id string, until time.Time, reason string) (time.Time, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return time.Time{}, err
+	}
+	defer tx.Rollback()
+	g, err := scanGrant(tx.QueryRowContext(ctx, grantQuery+` WHERE g.id = ?`, id))
+	if err != nil {
+		return time.Time{}, err
+	}
+	now := s.now()
+	if st := g.State(now); st != StateActive {
+		return time.Time{}, fmt.Errorf("%w: grant %s is %s", ErrConflict, id, st)
+	}
+	if !until.After(now) {
+		return time.Time{}, fmt.Errorf("the new end must be in the future")
+	}
+	if until.After(g.CertExpiresAt) {
+		return time.Time{}, fmt.Errorf("%w (%s)", ErrBeyondCeiling, g.CertExpiresAt.Format(time.RFC3339))
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE grants SET lease_until = ? WHERE id = ?`, unix(until), id); err != nil {
+		return time.Time{}, err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO grant_changes (grant_id, t, old_until, new_until, reason) VALUES (?, ?, ?, ?, ?)`,
+		id, unix(now), unix(g.ExpiresAt), unix(until), reason); err != nil {
+		return time.Time{}, err
+	}
+	return g.ExpiresAt, tx.Commit()
 }
 
 // DenyGrant records a denial of a pending grant.

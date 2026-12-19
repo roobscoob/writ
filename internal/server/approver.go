@@ -108,7 +108,7 @@ func (s *Server) handleApprove(w http.ResponseWriter, r *http.Request, a store.A
 		writeError(w, http.StatusConflict, fmt.Sprintf("grant is %s", g.State(s.now())))
 		return
 	}
-	approval, err := s.checkApproval(r.Context(), a, g, req.Certificate)
+	approval, err := s.checkApproval(r.Context(), a, g, req.Certificate, req.LeaseUntil)
 	if err != nil {
 		s.log.Warn("approval refused", "id", g.ID, "approver", a.Name, "err", err)
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -119,14 +119,15 @@ func (s *Server) handleApprove(w http.ResponseWriter, r *http.Request, a store.A
 		return
 	}
 	s.hub.notify(g.ID)
-	s.log.Info("grant approved", "id", g.ID, "approver", a.Name, "machines", approval.Machines, "expires", approval.ExpiresAt)
+	s.log.Info("grant approved", "id", g.ID, "approver", a.Name, "machines", approval.Machines,
+		"until", approval.LeaseUntil, "extendable_until", approval.ExpiresAt)
 	s.respondGrant(w, r, g.ID)
 }
 
 // checkApproval checks that certificate is a current writ certificate for
 // exactly this grant's key, ID and serial, signed by this approver's CA, on
 // known machines.
-func (s *Server) checkApproval(ctx context.Context, a store.Approver, g store.Grant, certificate string) (store.Approval, error) {
+func (s *Server) checkApproval(ctx context.Context, a store.Approver, g store.Grant, certificate string, leaseUntil *time.Time) (store.Approval, error) {
 	now := s.now()
 	cert, err := grantcert.Parse(certificate)
 	if err != nil {
@@ -160,12 +161,20 @@ func (s *Server) checkApproval(ctx context.Context, a store.Approver, g store.Gr
 	if err := s.checkMachinesExist(ctx, terms.Machines); err != nil {
 		return store.Approval{}, err
 	}
+	lease := terms.ValidBefore
+	if leaseUntil != nil {
+		lease = leaseUntil.Truncate(time.Second)
+		if !lease.After(now) || lease.After(terms.ValidBefore) {
+			return store.Approval{}, fmt.Errorf("lease_until must be after now and no later than the certificate's expiry")
+		}
+	}
 	return store.Approval{
 		ApproverID:  a.ID,
 		Certificate: grantcert.Format(cert),
 		Machines:    terms.Machines,
 		ValidAfter:  terms.ValidAfter,
 		ExpiresAt:   terms.ValidBefore,
+		LeaseUntil:  lease,
 	}, nil
 }
 
@@ -208,7 +217,7 @@ func (s *Server) handleListMachines(w http.ResponseWriter, r *http.Request, _ st
 	out := []api.Machine{}
 	for _, m := range machines {
 		out = append(out, api.Machine{
-			Name: m.Name, Address: m.Address, Port: m.Port, HostKey: m.HostKey,
+			Name: m.Name, Description: m.Description, Address: m.Address, Port: m.Port, HostKey: m.HostKey,
 			LastSeenAt: optTime(m.LastSeenAt),
 		})
 	}
@@ -297,9 +306,18 @@ func toAPIGrant(g store.Grant, now time.Time) api.Grant {
 		RequestedMachines: g.RequestedMachines, RequestedExpiresAt: g.RequestedExpiresAt, CreatedAt: g.CreatedAt,
 		DecidedAt: optTime(g.DecidedAt), Approver: g.ApproverName, DenyReason: g.DenyReason,
 		Certificate: g.Certificate, Machines: g.Machines,
-		ValidAfter: optTime(g.ValidAfter), ExpiresAt: optTime(g.ExpiresAt),
+		ValidAfter: optTime(g.ValidAfter), ExpiresAt: optTime(g.ExpiresAt), ExtendableUntil: extendable(g, now),
 		RevokedAt: optTime(g.RevokedAt), RevokedBy: g.RevokedByName, RevokeReason: g.RevokeReason,
 	}
+}
+
+// extendable is how far an active grant's lease can still go, if further
+// than it is.
+func extendable(g store.Grant, now time.Time) *time.Time {
+	if g.State(now) != store.StateActive || !g.CertExpiresAt.After(g.ExpiresAt) {
+		return nil
+	}
+	return optTime(g.CertExpiresAt)
 }
 
 func optTime(t time.Time) *time.Time {

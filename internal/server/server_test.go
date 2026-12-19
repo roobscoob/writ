@@ -33,7 +33,10 @@ type env struct {
 	approver string // bearer token
 }
 
-func setup(t *testing.T) *env {
+func setup(t *testing.T) *env { return setupWith(t, nil) }
+
+// setupWith is setup with a notifier (nil for the log).
+func setupWith(t *testing.T, notifier Notifier) *env {
 	t.Helper()
 	ctx := context.Background()
 	st, err := store.Open(filepath.Join(t.TempDir(), "writ.db"))
@@ -48,7 +51,7 @@ func setup(t *testing.T) *env {
 	if err := st.PutMachine(ctx, store.Machine{Name: "other", Address: "other.example", Port: 2222}); err != nil {
 		t.Fatal(err)
 	}
-	srv := New(st, Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	srv := New(st, Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Notifier: notifier})
 	ts := httptest.NewServer(srv.Handler())
 	t.Cleanup(ts.Close)
 

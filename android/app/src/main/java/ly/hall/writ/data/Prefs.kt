@@ -37,6 +37,13 @@ class Prefs(context: Context) {
 
     fun api(): Api = Api(serverUrl ?: error("not paired"), token)
 
+    /** The user closed the "show requests full screen" banner. */
+    var fullScreenBannerDismissed: Boolean
+        get() = prefs.getBoolean("full_screen_banner_dismissed", false)
+        set(v) {
+            prefs.edit().putBoolean("full_screen_banner_dismissed", v).apply()
+        }
+
     /**
      * Given the grants pending now, returns those not yet notified and
      * records them. Forgets grants no longer pending, so the set stays small.

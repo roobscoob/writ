@@ -69,6 +69,7 @@ spec:
           image: kokuzo.tailc38f.ts.net/writ-server:TAG
           ports:
             - containerPort: 8080
+            - containerPort: 8081 # public: /mcp, /ssh/*, /dl/* only
           env:
             # Push notifications: the Firebase (project writ-ec8df) service
             # account key, made by hand:
@@ -124,6 +125,21 @@ spec:
   ports:
     - port: 8080
       targetPort: 8080
+---
+# The public side, for agents off the tailnet (claude.ai): only /mcp, the SSH
+# relay /ssh/*, and /dl/*. The cluster's "kubernetes" Cloudflare tunnel
+# (default/cloudflared) routes https://writ-mcp.hall.ly here.
+apiVersion: v1
+kind: Service
+metadata:
+  name: writ-public
+  namespace: writ
+spec:
+  selector:
+    app: writ-server
+  ports:
+    - port: 8081
+      targetPort: 8081
 ---
 # HTTPS on the tailnet: the Tailscale proxy terminates TLS with a tailnet
 # certificate for writ.tailc38f.ts.net.

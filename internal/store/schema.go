@@ -97,4 +97,36 @@ CREATE TABLE events (
 	PRIMARY KEY (session_id, seq)
 ) WITHOUT ROWID;
 `,
+	`
+-- Where the server dials an outpost (its tailnet IP and port), as the
+-- outpost reports it: the relay can't resolve MagicDNS names.
+ALTER TABLE machines ADD COLUMN dial_addr TEXT;
+
+-- Server-wide values, such as the key relay tickets are signed with.
+CREATE TABLE settings (
+	key   TEXT PRIMARY KEY,
+	value BLOB NOT NULL
+);
+`,
+	`
+-- What a machine is and what its owner calls it, for agents to match
+-- "my desktop" to a name.
+ALTER TABLE machines ADD COLUMN description TEXT;
+`,
+	`
+-- The lease: when access actually ends. The certificate (expires_at) is the
+-- ceiling the approver signed; the agent can move the lease within it. NULL
+-- means the lease is the certificate's expiry.
+ALTER TABLE grants ADD COLUMN lease_until INTEGER;
+
+-- Every change to a lease after approval, for the record.
+CREATE TABLE grant_changes (
+	grant_id  TEXT    NOT NULL REFERENCES grants(id),
+	t         INTEGER NOT NULL,
+	old_until INTEGER NOT NULL,
+	new_until INTEGER NOT NULL,
+	reason    TEXT    NOT NULL
+);
+CREATE INDEX grant_changes_grant ON grant_changes(grant_id, t);
+`,
 }

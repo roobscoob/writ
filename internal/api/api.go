@@ -27,6 +27,8 @@ type Grant struct {
 	Machines    []string   `json:"machines,omitempty"`
 	ValidAfter  *time.Time `json:"valid_after,omitempty"`
 	ExpiresAt   *time.Time `json:"expires_at,omitempty"`
+	// ExtendableUntil is how far the agent may extend ExpiresAt on its own.
+	ExtendableUntil *time.Time `json:"extendable_until,omitempty"`
 
 	RevokedAt    *time.Time `json:"revoked_at,omitempty"`
 	RevokedBy    string     `json:"revoked_by,omitempty"`
@@ -34,11 +36,12 @@ type Grant struct {
 }
 
 type Machine struct {
-	Name       string     `json:"name"`
-	Address    string     `json:"address"`
-	Port       int        `json:"port"`
-	HostKey    string     `json:"host_key,omitempty"`
-	LastSeenAt *time.Time `json:"last_seen_at,omitempty"`
+	Name        string     `json:"name"`
+	Description string     `json:"description,omitempty"`
+	Address     string     `json:"address"`
+	Port        int        `json:"port"`
+	HostKey     string     `json:"host_key,omitempty"`
+	LastSeenAt  *time.Time `json:"last_seen_at,omitempty"`
 }
 
 // PairRequest registers a device as an approver.
@@ -57,6 +60,10 @@ type PairResponse struct {
 // and signed. The terms it was signed with are the terms granted.
 type ApproveRequest struct {
 	Certificate string `json:"certificate"`
+	// LeaseUntil is when access ends, if sooner than the certificate's
+	// expiry: the agent can then extend it up to that expiry on its own,
+	// and the approver is notified.
+	LeaseUntil *time.Time `json:"lease_until,omitempty"`
 }
 
 type DenyRequest struct {
@@ -124,6 +131,9 @@ type OutpostHello struct {
 	Address string `json:"address"` // what agents should connect to
 	Port    int    `json:"port"`
 	HostKey string `json:"host_key"` // authorized_keys form
+	// Listen is the outpost's own listener, ip:port: where the server's relay
+	// dials it, since the server can't resolve tailnet names.
+	Listen string `json:"listen,omitempty"`
 	// Starting is set on the first hello after the outpost starts: any
 	// session it had open is over.
 	Starting bool `json:"starting,omitempty"`

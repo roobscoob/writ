@@ -11,6 +11,7 @@ import android.content.pm.PackageManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.app.RemoteInput
 import androidx.core.content.ContextCompat
 import androidx.work.CoroutineWorker
 import androidx.work.ExistingPeriodicWorkPolicy
@@ -28,6 +29,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.tasks.await
+import ly.hall.writ.ApproveActivity
 import ly.hall.writ.BuildConfig
 import ly.hall.writ.MainActivity
 import ly.hall.writ.R
@@ -43,10 +45,17 @@ object Notify {
     const val CHANNEL = "requests-waiting"
     private const val OLD_CHANNELS = "requests"
     const val EXTRA_GRANT = "grant_id"
+    const val KEY_DENY_REASON = "deny_reason"
     private const val TAG = "writ"
 
-    // Notifications are told apart by tag, the grant ID; the ID is constant.
+    // Informational: an agent changed access it already had.
+    const val CHANGES_CHANNEL = "access-changes"
+
+    // Notifications are told apart by tag, the grant ID, and by ID: a request
+    // waiting on you, or a change to one already approved.
     private const val ID = 1
+    private const val CHANGE_ID = 2
+    private const val FAILED_ID = 3
 
     fun createChannel(context: Context) {
         val nm = context.getSystemService(NotificationManager::class.java)
@@ -62,6 +71,11 @@ object Notify {
             setBypassDnd(true)
         }
         nm.createNotificationChannel(channel)
+        nm.createNotificationChannel(
+            NotificationChannel(CHANGES_CHANNEL, "Access changes", NotificationManager.IMPORTANCE_DEFAULT).apply {
+                description = "An agent extended access you'd already approved"
+            },
+        )
     }
 
     /**
@@ -89,13 +103,19 @@ object Notify {
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
         ) return
-        val intent = Intent(context, MainActivity::class.java)
-            .setFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
-            .putExtra(EXTRA_GRANT, grantId)
-        val open = PendingIntent.getActivity(
-            context, grantId.hashCode(), intent,
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        val review = sheet(context, grantId, ApproveActivity.MODE_REVIEW)
+        val approve = sheet(context, grantId, ApproveActivity.MODE_APPROVE)
+        // Deny right from the notification, with an optional reason typed in.
+        val denyIntent = Intent(context, DenyReceiver::class.java).putExtra(EXTRA_GRANT, grantId)
+        val deny = PendingIntent.getBroadcast(
+            context, requestCode(grantId, 3), denyIntent,
+            PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
+        val denyAction = NotificationCompat.Action.Builder(0, "Deny", deny)
+            .addRemoteInput(RemoteInput.Builder(KEY_DENY_REASON).setLabel("Reason (optional)").build())
+            .setAllowGeneratedReplies(false)
+            .setSemanticAction(NotificationCompat.Action.SEMANTIC_ACTION_NONE)
+            .build()
         val hidden = NotificationCompat.Builder(context, CHANNEL)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle("An agent is waiting on you")
@@ -113,8 +133,13 @@ object Notify {
             .setOngoing(true)
             .setAutoCancel(false)
             .setOnlyAlertOnce(!alert)
-            .setContentIntent(open)
-            .addAction(0, "Review", open)
+            .setContentIntent(review)
+            .addAction(0, "Approve", approve)
+            .addAction(denyAction)
+            .addAction(0, "Review", review)
+        // Over the lock screen or a sleeping phone, the sheet itself comes up.
+        // Only on the first post: re-posting (each sync) mustn't relaunch it.
+        if (alert) builder.setFullScreenIntent(review, true)
         if (since != null) {
             // Counts up from the request: how long the agent has been waiting.
             builder.setWhen(since).setShowWhen(true).setUsesChronometer(true)
@@ -122,7 +147,92 @@ object Notify {
         NotificationManagerCompat.from(context).notify(grantId, ID, builder.build())
     }
 
+    private fun requestCode(grantId: String, action: Int) = grantId.hashCode() * 31 + action
+
+    /** Opens the approval sheet for a grant, in mode. */
+    fun sheet(context: Context, grantId: String, mode: String): PendingIntent {
+        val code = when (mode) {
+            ApproveActivity.MODE_APPROVE -> 1
+            ApproveActivity.MODE_DENY -> 2
+            else -> 0
+        }
+        return PendingIntent.getActivity(
+            context, requestCode(grantId, code), ApproveActivity.intent(context, grantId, mode),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+    }
+
+    /** A deny from the notification didn't go through; tapping opens the sheet to try again. */
+    fun denyFailed(context: Context, grantId: String, error: String) {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) return
+        val notification = NotificationCompat.Builder(context, CHANNEL)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle("Couldn't deny the request")
+            .setContentText("$error. Tap to try again.")
+            .setCategory(NotificationCompat.CATEGORY_ERROR)
+            .setAutoCancel(true)
+            .setContentIntent(sheet(context, grantId, ApproveActivity.MODE_DENY))
+            .build()
+        NotificationManagerCompat.from(context).notify(grantId, FAILED_ID, notification)
+    }
+
+    /** Whether writ may put the sheet over other apps ("Display over other apps"). */
+    fun canPopUp(context: Context): Boolean = android.provider.Settings.canDrawOverlays(context)
+
+    /**
+     * Brings the sheet up for a new request over whatever is on screen, if
+     * the user allowed writ to display over other apps (which also lets it
+     * start the sheet from the background). Otherwise the notification is
+     * the heads-up, and on a locked phone its full-screen intent.
+     */
+    fun popUp(context: Context, grantId: String) {
+        if (!canPopUp(context)) return
+        runCatching { context.startActivity(ApproveActivity.intent(context, grantId, ApproveActivity.MODE_REVIEW)) }
+            .onFailure { Log.w(TAG, "couldn't pop the sheet up", it) }
+    }
+
+    /** Whether the system lets the sheet come up full screen (Android 14+ asks the user). */
+    fun canUseFullScreen(context: Context): Boolean =
+        android.os.Build.VERSION.SDK_INT < 34 ||
+            context.getSystemService(NotificationManager::class.java).canUseFullScreenIntent()
+
     fun cancel(context: Context, grantId: String) = NotificationManagerCompat.from(context).cancel(grantId, ID)
+
+    /** Tells the user an agent extended an approved grant; tapping opens it, where Revoke is. */
+    fun extended(context: Context, g: Grant) {
+        val machines = machinesLabel(g.machines ?: g.requestedMachines)
+        val until = parseTime(g.expiresAt)?.short()
+        postChange(context, g.id, "${g.agent} extended access", if (until != null) "$machines until $until" else machines)
+    }
+
+    /** As extended, for a push whose grant couldn't be fetched. */
+    fun extendedUnfetched(context: Context, grantId: String, title: String, text: String) =
+        postChange(context, grantId, title, text)
+
+    private fun postChange(context: Context, grantId: String, title: String, text: String) {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) return
+        val intent = Intent(context, MainActivity::class.java)
+            .setFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            .putExtra(EXTRA_GRANT, grantId)
+        val open = PendingIntent.getActivity(
+            context, grantId.hashCode() + CHANGE_ID, intent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+        val notification = NotificationCompat.Builder(context, CHANGES_CHANNEL)
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setCategory(NotificationCompat.CATEGORY_STATUS)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setAutoCancel(true)
+            .setContentIntent(open)
+            .build()
+        NotificationManagerCompat.from(context).notify(grantId, CHANGE_ID, notification)
+    }
 
     /**
      * Makes the notifications match the requests: every pending one shown
@@ -133,10 +243,14 @@ object Notify {
         val pending = grants.filter { it.state == "pending" }
         val fresh = Prefs(context).newlyNotified(pending.map { it.id }).toSet()
         for (g in pending) show(context, g, alert = g.id in fresh)
+        // A request not seen before: put it in front of the user. (Ones
+        // that came by push were popped up then.)
+        pending.firstOrNull { it.id in fresh }?.let { popUp(context, it.id) }
         val ids = pending.map { it.id }.toSet()
         val nm = context.getSystemService(NotificationManager::class.java)
         for (n in nm.activeNotifications) {
-            if (n.tag != null && n.tag !in ids) nm.cancel(n.tag, n.id)
+            // Only waiting-request notifications; change notices clear themselves.
+            if (n.id == ID && n.tag != null && n.tag !in ids) nm.cancel(n.tag, n.id)
         }
     }
 
@@ -190,14 +304,26 @@ class PushService : FirebaseMessagingService() {
 
     override fun onMessageReceived(message: RemoteMessage) {
         val data = message.data
-        if (data["type"] != "grant_requested") return
         val id = data["grant_id"] ?: return
         val prefs = Prefs(this)
+        if (data["type"] == "grant_extended") {
+            val g = runBlocking { withTimeoutOrNull(10_000) { runCatching { prefs.api().grant(id) }.getOrNull() } }
+            if (g != null) {
+                Notify.extended(this, g)
+            } else {
+                Notify.extendedUnfetched(this, id, data["title"] ?: "Access extended", data["body"] ?: "Open writ to see the change.")
+            }
+            return
+        }
+        if (data["type"] != "grant_requested") return
         prefs.markNotified(id)
         // The push carries only the ID; the details come over the tailnet.
         val g = runBlocking { withTimeoutOrNull(10_000) { runCatching { prefs.api().grant(id) }.getOrNull() } }
         if (g != null) {
-            if (g.state == "pending") Notify.show(this, g, alert = true)
+            if (g.state == "pending") {
+                Notify.show(this, g, alert = true)
+                Notify.popUp(this, g.id)
+            }
         } else {
             Notify.showUnfetched(this, id, data["title"] ?: "An agent is waiting on you", data["body"] ?: "Open writ to review it.")
         }

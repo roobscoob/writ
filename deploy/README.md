@@ -24,6 +24,20 @@ Then substitute the tag into `kokuzo/writ.yaml` and `sudo k3s kubectl apply -f`
 it (first time), or `kubectl -n writ set image deploy/writ-server
 writ-server=kokuzo.tailc38f.ts.net/writ-server:$tag`.
 
+Agents off the tailnet (claude.ai) use https://writ-mcp.hall.ly: the
+`writ-public` Service (port 8081: /mcp, the SSH relay /ssh/*, /dl/*), routed by
+the cluster's locally managed "kubernetes" Cloudflare tunnel. Its routes are the
+ConfigMap `default/cloudflared`; the writ rule is
+
+```yaml
+    - hostname: writ-mcp.hall.ly
+      service: http://writ-public.writ.svc.cluster.local:8081
+```
+
+placed before the final 404 rule, then `kubectl -n default rollout restart
+deploy/cloudflared` (a few seconds' blip for every site on that tunnel). DNS is
+a proxied CNAME writ-mcp → 43a03b47-7686-4c86-a0f3-079a1b7e8b28.cfargotunnel.com.
+
 Admin commands run on the host against the live database (SQLite handles the
 two processes), as the database's owner:
 

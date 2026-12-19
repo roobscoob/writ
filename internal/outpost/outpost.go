@@ -72,7 +72,7 @@ func (o *Outpost) Run(ctx context.Context) error {
 func (o *Outpost) Serve(ctx context.Context, ln net.Listener) error {
 	_, port, _ := net.SplitHostPort(ln.Addr().String())
 	portNum, _ := strconv.Atoi(port)
-	go o.helloLoop(ctx, portNum)
+	go o.helloLoop(ctx, portNum, dialable(ln.Addr()))
 	go func() {
 		<-ctx.Done()
 		ln.Close()
@@ -110,11 +110,22 @@ func (o *Outpost) listen(ctx context.Context) (net.Listener, error) {
 	}
 }
 
+// dialable is the listener's address if the server could dial it, which a
+// wildcard (":2222") isn't.
+func dialable(a net.Addr) string {
+	tcp, ok := a.(*net.TCPAddr)
+	if !ok || tcp.IP == nil || tcp.IP.IsUnspecified() {
+		return ""
+	}
+	return tcp.String()
+}
+
 // helloLoop tells the server where this outpost is and that it's up.
-func (o *Outpost) helloLoop(ctx context.Context, port int) {
+func (o *Outpost) helloLoop(ctx context.Context, port int, listen string) {
 	hello := api.OutpostHello{
 		Address:  o.cfg.Address,
 		Port:     port,
+		Listen:   listen,
 		HostKey:  strings.TrimSpace(string(ssh.MarshalAuthorizedKey(o.hostKey.PublicKey()))),
 		Starting: true,
 	}

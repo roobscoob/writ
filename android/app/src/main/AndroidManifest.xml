@@ -3,6 +3,11 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- The approval sheet comes up over the lock screen for a new request. -->
+    <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+    <!-- "Display over other apps": lets a new request bring the sheet up over
+         whatever app is open, not just as a notification. -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
     <application
         android:name=".WritApp"
@@ -24,6 +29,23 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- The approval sheet: its own task, so it floats over whatever app
+             is open and closing it goes back there. -->
+        <activity
+            android:name=".ApproveActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:launchMode="singleInstance"
+            android:taskAffinity=""
+            android:showWhenLocked="true"
+            android:turnScreenOn="true"
+            android:theme="@style/Theme.Writ.Sheet"
+            android:windowSoftInputMode="adjustResize" />
+
+        <receiver
+            android:name=".notify.DenyReceiver"
+            android:exported="false" />
 
         <service
             android:name=".notify.PushService"

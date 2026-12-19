@@ -43,7 +43,17 @@ func NewFCM(ctx context.Context, serviceAccountJSON []byte, st *store.Store, log
 }
 
 func (f *FCM) GrantRequested(_ context.Context, g store.Grant) {
-	// Not on the agent's request: a slow push mustn't hold up its reply.
+	f.push("grant_requested", g.ID, "Access request", "An agent is asking for SSH access")
+}
+
+func (f *FCM) GrantExtended(_ context.Context, g store.Grant, _ time.Time) {
+	f.push("grant_extended", g.ID, "Access extended", "An agent extended its SSH access")
+}
+
+// push sends every approver a data message about a grant. It carries only the
+// grant ID and generic text: Google never sees what was asked for, and the app
+// fetches the rest over the tailnet. It doesn't hold up the agent's reply.
+func (f *FCM) push(kind, grantID, title, body string) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
@@ -58,33 +68,30 @@ func (f *FCM) GrantRequested(_ context.Context, g store.Grant) {
 				continue
 			}
 			sent++
-			name, err := f.send(ctx, a.PushToken, g)
+			name, err := f.send(ctx, a.PushToken, map[string]string{
+				"type": kind, "grant_id": grantID, "title": title, "body": body,
+			})
 			if err != nil {
-				f.log.Error("push failed", "approver", a.Name, "grant", g.ID, "err", err)
+				f.log.Error("push failed", "kind", kind, "approver", a.Name, "grant", grantID, "err", err)
 				continue
 			}
-			f.log.Info("pushed", "approver", a.Name, "grant", g.ID, "message", name)
+			f.log.Info("pushed", "kind", kind, "approver", a.Name, "grant", grantID, "message", name)
 		}
 		if sent == 0 {
-			f.log.Warn("no approver has a push token", "grant", g.ID)
+			f.log.Warn("no approver has a push token", "grant", grantID)
 		}
 	}()
 }
 
-// send pushes to one device and returns FCM's name for the message.
-func (f *FCM) send(ctx context.Context, deviceToken string, g store.Grant) (string, error) {
+// send pushes data to one device and returns FCM's name for the message.
+func (f *FCM) send(ctx context.Context, deviceToken string, data map[string]string) (string, error) {
 	token, err := f.tokens.Token()
 	if err != nil {
 		return "", err
 	}
 	body, _ := json.Marshal(map[string]any{"message": map[string]any{
-		"token": deviceToken,
-		"data": map[string]string{
-			"type":     "grant_requested",
-			"grant_id": g.ID,
-			"title":    "Access request",
-			"body":     "An agent is asking for SSH access",
-		},
+		"token":   deviceToken,
+		"data":    data,
 		"android": map[string]any{"priority": "HIGH"},
 	}})
 	req, err := http.NewRequestWithContext(ctx, "POST",
@@ -116,6 +123,12 @@ type bothNotifiers []Notifier
 func (n bothNotifiers) GrantRequested(ctx context.Context, g store.Grant) {
 	for _, x := range n {
 		x.GrantRequested(ctx, g)
+	}
+}
+
+func (n bothNotifiers) GrantExtended(ctx context.Context, g store.Grant, old time.Time) {
+	for _, x := range n {
+		x.GrantExtended(ctx, g, old)
 	}
 }
 

@@ -1,3 +1,13 @@
 <resources>
     <style name="Theme.Writ" parent="android:Theme.Material.NoActionBar" />
+
+    <!-- The approval sheet: see-through, so it draws its own scrim over
+         whatever is behind it. -->
+    <style name="Theme.Writ.Sheet" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:backgroundDimEnabled">false</item>
+        <item name="android:windowAnimationStyle">@android:style/Animation.Translucent</item>
+    </style>
 </resources>

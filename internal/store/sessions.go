@@ -21,25 +21,36 @@ func (s *Store) NewOutpostToken(ctx context.Context, machine string) (string, er
 
 // MachineByToken finds the machine an outpost token belongs to.
 func (s *Store) MachineByToken(ctx context.Context, token string) (Machine, error) {
-	var m Machine
-	var hostKey sql.NullString
-	var created int64
-	var seen sql.NullInt64
-	err := s.db.QueryRowContext(ctx,
-		`SELECT name, address, port, host_key, created_at, last_seen_at FROM machines WHERE token_hash = ?`,
-		hashToken(token)).Scan(&m.Name, &m.Address, &m.Port, &hostKey, &created, &seen)
-	if errors.Is(err, sql.ErrNoRows) {
-		return Machine{}, ErrNotFound
-	}
-	m.HostKey, m.CreatedAt, m.LastSeenAt = hostKey.String, time.Unix(created, 0), fromUnix(seen)
-	return m, err
+	return scanMachine(s.db.QueryRowContext(ctx,
+		`SELECT `+machineColumns+` FROM machines WHERE token_hash = ?`, hashToken(token)))
 }
 
 // OutpostHello records what an outpost says about itself, and that it's up.
-func (s *Store) OutpostHello(ctx context.Context, machine, address string, port int, hostKey string) error {
-	return s.expectOne(s.db.ExecContext(ctx,
-		`UPDATE machines SET address = ?, port = ?, host_key = ?, last_seen_at = ? WHERE name = ?`,
-		address, port, hostKey, unix(s.now()), machine))
+// dialAddr is where the outpost is listening; empty keeps the old one.
+func (s *Store) OutpostHello(ctx context.Context, machine, address string, port int, hostKey, dialAddr string) error {
+	return s.expectOne(s.db.ExecContext(ctx, `
+		UPDATE machines SET address = ?, port = ?, host_key = ?, last_seen_at = ?,
+			dial_addr = coalesce(?, dial_addr)
+		WHERE name = ?`,
+		address, port, hostKey, unix(s.now()), nullString(dialAddr), machine))
+}
+
+// --- settings ---
+
+// RelayKey returns the key relay tickets are signed with, making it on first
+// use.
+func (s *Store) RelayKey(ctx context.Context) ([]byte, error) {
+	fresh := make([]byte, 32)
+	if _, err := rand.Read(fresh); err != nil {
+		return nil, err
+	}
+	if _, err := s.db.ExecContext(ctx,
+		`INSERT INTO settings (key, value) VALUES ('relay_key', ?) ON CONFLICT (key) DO NOTHING`, fresh); err != nil {
+		return nil, err
+	}
+	var key []byte
+	err := s.db.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = 'relay_key'`).Scan(&key)
+	return key, err
 }
 
 // --- sessions ---
@@ -128,6 +139,51 @@ func (s *Store) ListSessions(ctx context.Context, grantID string) ([]Session, er
 			return nil, err
 		}
 		out = append(out, sess)
+	}
+	return out, rows.Err()
+}
+
+// SessionInfo is a session with who ran it under what.
+type SessionInfo struct {
+	Session
+	AgentName string
+	GrantName string
+}
+
+// RecentSessions returns sessions newest first, across every agent: those
+// started before before (if set), on machine (if set), by agent (if set).
+func (s *Store) RecentSessions(ctx context.Context, machine, agent string, before time.Time, limit int) ([]SessionInfo, error) {
+	q := `SELECT s.id, s.grant_id, s.machine, s.client_addr, s.command, s.subsystem, s.started_at, s.ended_at,
+			s.exit_status, s.end_reason, a.name, g.name
+		FROM sessions s JOIN grants g ON g.id = s.grant_id JOIN agents a ON a.id = g.agent_id
+		WHERE (? = '' OR s.machine = ?) AND (? = '' OR a.name = ?) AND (? = 0 OR s.started_at < ?)
+		ORDER BY s.started_at DESC LIMIT ?`
+	var b int64
+	if !before.IsZero() {
+		b = ms(before)
+	}
+	rows, err := s.db.QueryContext(ctx, q, machine, machine, agent, agent, b, b, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SessionInfo
+	for rows.Next() {
+		var si SessionInfo
+		var command, subsystem, reason sql.NullString
+		var started int64
+		var ended, exit sql.NullInt64
+		if err := rows.Scan(&si.ID, &si.GrantID, &si.Machine, &si.ClientAddr, &command, &subsystem,
+			&started, &ended, &exit, &reason, &si.AgentName, &si.GrantName); err != nil {
+			return nil, err
+		}
+		si.Command, si.Subsystem, si.EndReason = command.String, subsystem.String, reason.String
+		si.StartedAt, si.EndedAt = time.UnixMilli(started), fromMS(ended)
+		if exit.Valid {
+			n := int(exit.Int64)
+			si.ExitStatus = &n
+		}
+		out = append(out, si)
 	}
 	return out, rows.Err()
 }

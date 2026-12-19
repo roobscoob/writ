@@ -25,6 +25,7 @@ import (
 const usage = `usage: writ-server [-db PATH] COMMAND
 
   serve [-listen ADDR] [-max-duration DUR] [-fcm-service-account FILE]
+        [-public-listen ADDR -public-url URL] [-dl-dir DIR]
   agent add [-url SERVER_URL] NAME    print a new agent's MCP token
   agent list
   agent revoke NAME
@@ -33,6 +34,7 @@ const usage = `usage: writ-server [-db PATH] COMMAND
   approver revoke NAME
   machine add [-port N] [-host-key LINE] NAME ADDRESS   print the machine's outpost token
   machine token NAME                  replace the machine's outpost token
+  machine describe NAME TEXT...       say what it is and what you call it, for agents
   machine list
   machine rm NAME
 
@@ -70,6 +72,12 @@ func main() {
 		err = withName(args[2:], func(name string) error { return st.RevokeApprover(ctx, name) })
 	case "machine add":
 		err = machineAdd(ctx, st, args[2:])
+	case "machine describe":
+		if len(args) < 4 {
+			err = errors.New("usage: machine describe NAME TEXT...")
+		} else {
+			err = st.SetMachineDescription(ctx, args[2], strings.Join(args[3:], " "))
+		}
 	case "machine token":
 		err = withName(args[2:], func(name string) error { return printOutpostToken(ctx, st, name) })
 	case "machine list":
@@ -91,13 +99,20 @@ func main() {
 
 func serve(st *store.Store, args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
-	listen := fs.String("listen", "127.0.0.1:8080", "address to listen on")
+	listen := fs.String("listen", "127.0.0.1:8080", "address to listen on (everything: for the tailnet)")
 	maxDuration := fs.Duration("max-duration", 7*24*time.Hour, "longest access an agent may ask for")
 	fcmKey := fs.String("fcm-service-account", os.Getenv("WRIT_FCM_SERVICE_ACCOUNT"), "Firebase service account key (JSON) for push notifications")
+	publicListen := fs.String("public-listen", os.Getenv("WRIT_PUBLIC_LISTEN"),
+		"address for the public side: /mcp, the SSH relay and downloads only (off if empty)")
+	publicURL := fs.String("public-url", os.Getenv("WRIT_PUBLIC_URL"), "the public side's URL, e.g. https://writ-mcp.hall.ly")
+	dlDir := fs.String("dl-dir", os.Getenv("WRIT_DL_DIR"), "directory with the static ssh and ssh-keygen to serve at /dl/")
 	fs.Parse(args)
+	if (*publicListen == "") != (*publicURL == "") {
+		return errors.New("give -public-listen and -public-url together")
+	}
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, nil))
-	opts := server.Options{MaxDuration: *maxDuration, Logger: logger}
+	opts := server.Options{MaxDuration: *maxDuration, Logger: logger, PublicURL: *publicURL, DLDir: *dlDir}
 	if *fcmKey != "" {
 		data, err := os.ReadFile(*fcmKey)
 		if err != nil {
@@ -111,21 +126,33 @@ func serve(st *store.Store, args []string) error {
 		logger.Info("push notifications on")
 	}
 	srv := server.New(st, opts)
-	httpServer := &http.Server{Addr: *listen, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	servers := []*http.Server{{Addr: *listen, Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}}
+	if *publicListen != "" {
+		servers = append(servers, &http.Server{Addr: *publicListen, Handler: srv.PublicHandler(), ReadHeaderTimeout: 10 * time.Second})
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	go func() {
-		<-ctx.Done()
-		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		httpServer.Shutdown(shutdown)
-	}()
-	logger.Info("listening", "addr", *listen)
-	if err := httpServer.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
-		return err
+	errs := make(chan error, len(servers))
+	for _, hs := range servers {
+		logger.Info("listening", "addr", hs.Addr, "public", hs.Addr == *publicListen)
+		go func() {
+			if err := hs.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+				errs <- err
+			}
+		}()
 	}
-	return nil
+	var err error
+	select {
+	case <-ctx.Done():
+	case err = <-errs:
+	}
+	shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for _, hs := range servers {
+		hs.Shutdown(shutdown)
+	}
+	return err
 }
 
 func agentAdd(ctx context.Context, st *store.Store, args []string) error {
@@ -226,13 +253,13 @@ func machineList(ctx context.Context, st *store.Store) error {
 	if err != nil {
 		return err
 	}
-	w := table("NAME", "ADDRESS", "PORT", "HOST KEY", "LAST SEEN")
+	w := table("NAME", "ADDRESS", "PORT", "HOST KEY", "LAST SEEN", "DESCRIPTION")
 	for _, m := range machines {
 		hostKey := "-"
 		if key, _, _, _, err := ssh.ParseAuthorizedKey([]byte(m.HostKey)); err == nil {
 			hostKey = key.Type() + " " + ssh.FingerprintSHA256(key)
 		}
-		fmt.Fprintf(w, "%s\t%s\t%d\t%s\t%s\n", m.Name, m.Address, m.Port, hostKey, day(m.LastSeenAt))
+		fmt.Fprintf(w, "%s\t%s\t%d\t%s\t%s\t%s\n", m.Name, m.Address, m.Port, hostKey, day(m.LastSeenAt), m.Description)
 	}
 	return w.Flush()
 }

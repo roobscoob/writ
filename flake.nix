@@ -42,11 +42,19 @@
               ./internal
             ];
           };
-          vendorHash = "sha256-Cx5TA7qWf6dEPe+K0WvAUpwwspWniZ2QCP9hhL25Ji0=";
+          vendorHash = "sha256-Bcdw3K7j8210ZsoWg0X+4dzLQBwQClzNHBqER8yDXI8=";
           env.CGO_ENABLED = "0";
           # The outpost tests need a network and a real user.
           doCheck = false;
         };
+        # The ssh client the public side gives out at /dl/ssh (and ssh-keygen):
+        # static, so it runs in any x86_64 Linux sandbox, and OpenSSH >= 9.9,
+        # for the outposts' ML-KEM key exchange. Only built for x86_64-linux.
+        sshStatic = pkgs.pkgsStatic.openssh.overrideAttrs { doCheck = false; };
+        dl = pkgs.runCommand "writ-dl" { } ''
+          mkdir -p $out/dl
+          cp ${sshStatic}/bin/ssh ${sshStatic}/bin/ssh-keygen $out/dl/
+        '';
         # Changes with the build, so a new image gets a new tag.
         tag = builtins.substring 11 12 writ.outPath;
       in
@@ -55,11 +63,16 @@
           inherit writ;
           default = writ;
 
-          # writ-server for kokuzo's k3s (deploy/kokuzo).
+          # writ-server for kokuzo's k3s (deploy/kokuzo). 8080 is everything,
+          # for the tailnet; 8081 is the public side (/mcp, the SSH relay,
+          # /dl/), for Cloudflare's tunnel to writ-mcp.hall.ly.
           serverImage = pkgs.dockerTools.buildLayeredImage {
             name = "kokuzo.tailc38f.ts.net/writ-server";
             inherit tag;
-            contents = [ pkgs.dockerTools.caCertificates ];
+            contents = [
+              pkgs.dockerTools.caCertificates
+              dl
+            ];
             extraCommands = "mkdir -m 1777 tmp";
             config = {
               Entrypoint = [ "${writ}/bin/writ-server" ];
@@ -71,11 +84,20 @@
                 "0.0.0.0:8080"
               ];
               User = "10001:10001";
-              Env = [ "SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt" ];
-              ExposedPorts."8080/tcp" = { };
+              Env = [
+                "SSL_CERT_FILE=/etc/ssl/certs/ca-bundle.crt"
+                "WRIT_PUBLIC_LISTEN=0.0.0.0:8081"
+                "WRIT_PUBLIC_URL=https://writ-mcp.hall.ly"
+                "WRIT_DL_DIR=/dl"
+              ];
+              ExposedPorts = {
+                "8080/tcp" = { };
+                "8081/tcp" = { };
+              };
             };
           };
-        };
+        }
+        // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux { inherit sshStatic; };
 
         devShells.default = pkgs.mkShell {
           packages = [
