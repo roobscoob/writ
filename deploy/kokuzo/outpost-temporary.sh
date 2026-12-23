@@ -22,6 +22,6 @@ test -f /var/lib/writ-outpost/outpost.json
 systemctl stop writ-outpost 2>/dev/null || true
 systemctl reset-failed writ-outpost 2>/dev/null || true
 systemd-run --unit=writ-outpost --description="writ outpost (temporary, until nixos-config has it)" \
-	-p Restart=always -p RestartSec=5 -p After=tailscaled.service \
+	-p Restart=always -p RestartSec=5 -p After=tailscaled.service -p KillMode=process \
 	/var/lib/writ-outpost/writ-outpost -config /var/lib/writ-outpost/outpost.json
 systemctl --no-pager status writ-outpost | head -5

@@ -222,6 +222,9 @@
                 ExecStart = "${cfg.package}/bin/writ-outpost -config ${cfg.configFile}";
                 Restart = "always";
                 RestartSec = 5;
+                # Programs agents leave running are in this unit; a restart
+                # should only replace the outpost.
+                KillMode = "process";
                 StateDirectory = "writ-outpost";
                 StateDirectoryMode = "0700";
               };

@@ -73,8 +73,10 @@ outpost token) and an `outpost.json`:
 }
 ```
 
-Only the phone's CA goes in `trusted_cas`. The `writ` CLI's key sits
-unencrypted on the Mac, where any agent there could read it.
+Only the phone's and the Mac app's CAs go in `trusted_cas`. The `writ` CLI's
+key is a plain file, which any agent running as you could read. The outpost
+reads its config when it starts, so restart it after a change; that ends the
+commands agents are running on it.
 
 **kokuzo** (NixOS, root on tmpfs): `nixosModules.outpost` in this flake is the
 real home, once nixos-config enables `services.writ-outpost`. Until then,
@@ -82,6 +84,8 @@ real home, once nixos-config enables `services.writ-outpost`. Until then,
 unit by hand; both vanish at reboot, so rerun it after one. The shell is
 `["/run/current-system/sw/bin/bash", "-c"]`: not a login shell, whose profile
 writes terminal-title escapes into every recording. The outpost sets PATH.
+Programs that agents leave running stay in the outpost's unit, so it has
+`KillMode=process`: without it, restarting the outpost kills them all.
 
 **Windows**: copy `writ-outpost.exe` (`GOOS=windows CGO_ENABLED=0 go build
 ./cmd/writ-outpost`) and `outpost.json` (with `"password_file":
@@ -89,3 +93,25 @@ writes terminal-title escapes into every recording. The outpost sets PATH.
 `windows/install.ps1` as an administrator. It makes the hidden `agent` user,
 locks `C:\ProgramData\writ` to SYSTEM and Administrators, and installs the
 `writ-outpost` service. Commands run in Windows PowerShell.
+
+## Mac approver
+
+`darwinModules.approver` in this flake, for nix-darwin:
+
+```nix
+inputs.writ.url = "github:roobscoob/writ";
+# in the system's modules:
+inputs.writ.darwinModules.approver
+{ services.writ-approver.enable = true; }
+```
+
+It starts Writ.app at login and its helper as a root daemon. The app is compiled
+with the machine's own Xcode (26 or later; see `macos/package.nix`). Then:
+
+1. `writ-server approver pair macbook` on the server, and type the code into the
+   app's panel.
+2. Add the app's CA key (Copy CA Key in the same panel) to `trusted_cas` on each
+   machine, and restart its outpost.
+
+To retire it: `writ-server approver revoke macbook`, and take its key out of
+`trusted_cas`.

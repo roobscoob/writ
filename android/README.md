@@ -19,7 +19,8 @@ every 15 minutes instead. To turn on FCM, add an Android app with package
 `ly.hall.writ` to a Firebase project, drop its `google-services.json` in
 `app/`, and rebuild. The app sends its token to the server on pairing and
 whenever it changes, and expects data messages
-`{type: "grant_requested", grant_id, title, body}`.
+`{type, grant_id, title, body}`, where type is `grant_requested`,
+`grant_extended`, or `grant_decided` (by another approver).
 
 ## On-device test
 

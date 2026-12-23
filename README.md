@@ -18,9 +18,11 @@ Three pieces:
   everything to the server.
 - **Android app** (`android/`): push notifications, the approval screen, live and
   past sessions. It holds the CA key.
+- **Mac app** (`macos/`): approve, deny and revoke from the menu bar, with
+  Touch ID. It holds a CA key of its own.
 
-`cmd/writ` is a command-line approver: the phone's stand-in until the app
-exists, and a backup after.
+`cmd/writ` is a command-line approver for trying things out: its CA key is a
+plain file, so don't have real outposts trust it.
 
 ## How access works
 
@@ -28,7 +30,7 @@ Access is an OpenSSH user certificate over a keypair the agent generates
 itself, so the private key never leaves the agent's machine or shows up in its
 transcript.
 
-**The server never holds a CA key.** An approver (the phone, or `writ`) builds
+**The server never holds a CA key.** An approver (the phone, the Mac, or `writ`) builds
 the certificate from the grant and signs it with its own CA key; the server
 only checks and records it. Outposts trust a pinned list of approver CA keys,
 so a compromised server (it's the one piece agents talk to directly) can't
@@ -60,7 +62,7 @@ CAs are RSA-4096 for now.
 - `check_ssh_request(id, wait_seconds?)`: keep waiting, or read the outcome.
 - `extend_ssh_access(id, expires_at | duration, reason)`: move the end of an
   active grant, with no approval needed, up to the certificate's own expiry. The
-  phone signs certificates for 7 days and sends the lease the approver chose,
+  apps sign certificates for 7 days and send the lease the approver chose,
   so an agent can extend up to 7 days; the approver gets a push each time and
   can revoke. Outposts and the relay enforce the lease through the server.
   Once approved it returns the certificate, known_hosts lines and the ssh
@@ -93,6 +95,8 @@ Bearer token from pairing. JSON shapes are in `internal/api`.
 ```
 POST /api/pair                  {code, ca_key, push_token?} -> {token, approver}   (no auth)
 GET  /api/grants[?state=all]    pending + active, or everything
+                                (with If-None-Match: <ETag> and ?wait=N, up to
+                                60, waits for a change; 304 if there's none)
 GET  /api/grants/{id}
 POST /api/grants/{id}/approve   {certificate}
 POST /api/grants/{id}/deny      {reason}
@@ -100,6 +104,16 @@ POST /api/grants/{id}/revoke    {reason}
 GET  /api/machines
 PUT  /api/push-token            {token}
 ```
+
+When one approver approves, denies or revokes, the others get a
+`grant_decided` push, so they stop asking and you see it everywhere.
+
+A name can be paired again once its approver is revoked; the old one is kept,
+renamed, for the grants it decided.
+
+`internal/grantcert/testdata/vectors.json` holds certificates that the Go,
+Android and Mac code must all build byte for byte. A change to the format needs
+`go test ./internal/grantcert -run TestVectors -update` and all three changed.
 
 ## Running it
 
