@@ -231,6 +231,7 @@ final class Popup: ObservableObject {
             p.animationBehavior = .alertPanel
             let host = NSHostingController(rootView: PopupView().environmentObject(self))
             host.sizingOptions = .preferredContentSize
+            host.safeAreaRegions = [] // no gap for the hidden title bar
             p.contentViewController = host
             panel = p
         }
@@ -358,25 +359,29 @@ struct PopupView: View {
         }
     }
 
+    /// The size macOS draws its small fingerprint, whatever frame it's given.
+    /// The other states match it, so nothing moves as they change.
+    private let icon: CGFloat = 32
+
     private var status: some View {
         VStack(spacing: 8) {
             switch popup.phase {
             case .ready:
-                TouchID(context: popup.context).id(ObjectIdentifier(popup.context)).frame(width: 44, height: 44)
+                TouchID(context: popup.context).id(ObjectIdentifier(popup.context)).frame(width: icon, height: icon)
                 Text("Touch ID to approve").foregroundStyle(.secondary)
             case .paused(let why):
                 Button { popup.listen() } label: {
-                    Image(systemName: "touchid").font(.system(size: 36)).foregroundStyle(.secondary).frame(width: 44, height: 44)
+                    Image(systemName: "touchid").font(.system(size: 28)).foregroundStyle(.secondary).frame(width: icon, height: icon)
                 }
                 .buttonStyle(.plain)
                 Text(why ?? "Click to use Touch ID").foregroundStyle(why == nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(.red))
                     .multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
             case .working:
-                ProgressView().controlSize(.regular).frame(width: 44, height: 44)
+                ProgressView().controlSize(.small).frame(width: icon, height: icon)
                 Text("One moment…").foregroundStyle(.secondary)
             case .done(let approved, let text):
                 Image(systemName: approved ? "checkmark.circle.fill" : "xmark.circle.fill")
-                    .font(.system(size: 36)).foregroundStyle(approved ? .green : .red).frame(width: 44, height: 44)
+                    .font(.system(size: 28)).foregroundStyle(approved ? .green : .red).frame(width: icon, height: icon)
                 Text(text)
             }
         }
@@ -407,7 +412,7 @@ private struct TouchID: NSViewRepresentable {
     let context: LAContext
 
     func makeNSView(context _: Context) -> LAAuthenticationView {
-        LAAuthenticationView(context: context, controlSize: .large)
+        LAAuthenticationView(context: context, controlSize: .small)
     }
 
     func updateNSView(_: LAAuthenticationView, context _: Context) {}
