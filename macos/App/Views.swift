@@ -171,7 +171,7 @@ private func copy(_ s: String) {
     NSPasteboard.general.setString(s, forType: .string)
 }
 
-// MARK: A request's window
+// MARK: The window for access already decided
 
 struct GrantView: View {
     let id: String
@@ -185,44 +185,16 @@ struct GrantView: View {
                 ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
-        .frame(minWidth: 460, idealWidth: 520, minHeight: 420, idealHeight: 560)
+        .frame(minWidth: 420, idealWidth: 480, minHeight: 320, idealHeight: 420)
     }
 }
 
 private struct GrantDetail: View {
     let grant: Grant
     @EnvironmentObject private var model: Model
-    @State private var chosen: Set<String>
-    @State private var length = Length.requested
-    @State private var stopping: String? // the reason being typed to deny or revoke
+    @State private var stopping: String? // the reason being typed to revoke
+    @State private var busy = false
     @State private var error: String?
-
-    /// How long to grant.
-    private enum Length: Hashable {
-        case requested
-        case hours(Double)
-
-        static let choices = [0.25, 0.5, 1, 2, 4, 8, 24, 72, 168]
-
-        func until(_ g: Grant) -> Date {
-            switch self {
-            case .requested: Approval.defaultLease(g)
-            case .hours(let h): .now.addingTimeInterval(h * 3600)
-            }
-        }
-
-        static func label(_ h: Double) -> String {
-            Duration.seconds(h * 3600).formatted(.units(allowed: [.days, .hours, .minutes], width: .wide))
-        }
-    }
-
-    init(grant: Grant) {
-        self.grant = grant
-        _chosen = State(initialValue: Set(grant.requestedMachines))
-    }
-
-    private var busy: Bool { model.busy.contains(grant.id) }
-    private var everyMachine: Bool { grant.requestedMachines == [CertBuilder.allMachines] }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -233,16 +205,19 @@ private struct GrantDetail: View {
                         .textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     Divider()
-                    if grant.isPending { terms } else { outcome }
+                    outcome
                 }
                 .padding(20)
             }
-            Divider()
-            VStack(alignment: .leading, spacing: 10) {
-                if let error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
-                actions
+            if grant.isActive || error != nil {
+                Divider()
+                VStack(alignment: .leading, spacing: 10) {
+                    if let error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
+                    actions
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(16)
             }
-            .padding(16)
         }
     }
 
@@ -253,43 +228,6 @@ private struct GrantDetail: View {
                 .foregroundStyle(.secondary)
         }
     }
-
-    // MARK: Pending
-
-    @ViewBuilder private var terms: some View {
-        if everyMachine {
-            Label("Every machine, including any you add later", systemImage: "exclamationmark.triangle.fill")
-                .foregroundStyle(.orange)
-        } else if grant.requestedMachines.count == 1 {
-            LabeledContent("Machine", value: grant.requestedMachines[0])
-        } else {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Machines")
-                ForEach(grant.requestedMachines, id: \.self) { m in
-                    Toggle(m, isOn: Binding(
-                        get: { chosen.contains(m) },
-                        set: { if $0 { chosen.insert(m) } else { chosen.remove(m) } }))
-                }
-            }
-        }
-        VStack(alignment: .leading, spacing: 6) {
-            Picker("Access lasts", selection: $length) {
-                Text(requestedLabel).tag(Length.requested)
-                Divider()
-                ForEach(Length.choices, id: \.self) { Text(Length.label($0)).tag(Length.hours($0)) }
-            }
-            .fixedSize()
-            Text("The agent can extend it up to 7 days without asking again. You’ll be notified.")
-                .font(.callout).foregroundStyle(.secondary)
-        }
-    }
-
-    private var requestedLabel: String {
-        let until = Approval.defaultLease(grant)
-        return until == grant.requestedExpiresAt ? "As requested, until \(until.short)" : "1 hour (the requested end has passed)"
-    }
-
-    // MARK: Decided
 
     @ViewBuilder private var outcome: some View {
         let machines = machinesLabel(grant.machines ?? grant.requestedMachines)
@@ -316,48 +254,26 @@ private struct GrantDetail: View {
 
     @ViewBuilder private var actions: some View {
         if let reason = stopping {
-            let verb = grant.isPending ? "Deny" : "Revoke"
             HStack {
                 TextField("Reason, shown to the agent (optional)", text: Binding(get: { reason }, set: { stopping = $0 }))
                     .textFieldStyle(.roundedBorder)
-                    .onSubmit(stop)
+                    .onSubmit(revoke)
                 Button("Cancel") { stopping = nil }.keyboardShortcut(.cancelAction)
-                Button(verb, role: .destructive, action: stop).disabled(busy)
-            }
-        } else if grant.isPending {
-            HStack {
-                Button("Deny…") { stopping = "" }.disabled(busy)
-                Spacer()
-                if busy { ProgressView().controlSize(.small) }
-                Button { approve() } label: { Label("Approve", systemImage: "touchid") }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(busy || chosen.isEmpty)
+                Button("Revoke", role: .destructive, action: revoke).disabled(busy)
             }
         } else if grant.isActive {
-            HStack {
-                Button("Revoke Access…", role: .destructive) { stopping = "" }.disabled(busy)
-                Spacer()
-            }
+            Button("Revoke Access…", role: .destructive) { stopping = "" }
         }
     }
 
-    private func approve() {
+    private func revoke() {
+        guard let reason = stopping, !busy else { return }
+        busy = true
         error = nil
         Task {
+            defer { busy = false }
             do {
-                _ = try await model.approve(grant, machines: Array(chosen), until: length.until(grant))
-            } catch {
-                self.error = error.localizedDescription
-            }
-        }
-    }
-
-    private func stop() {
-        guard let reason = stopping else { return }
-        error = nil
-        Task {
-            do {
-                if grant.isPending { try await model.deny(grant.id, reason: reason) } else { try await model.revoke(grant.id, reason: reason) }
+                try await model.revoke(grant.id, reason: reason)
                 stopping = nil
             } catch {
                 self.error = error.localizedDescription

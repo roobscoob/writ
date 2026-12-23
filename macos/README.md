@@ -1,8 +1,9 @@
 # Writ for Mac
 
-The approver as a menu bar app: it hears of requests, shows what's asked and
-why, and approves by signing the certificate with this Mac's own CA key, after
-Touch ID. To install it, see `deploy/README.md`.
+The approver as a menu bar app. A request comes up on screen, saying what's
+asked and why, with Touch ID already listening: one touch signs the certificate
+with this Mac's own CA key. Not Now puts it off to the menu, which also lists
+who has access, to revoke it. To install it, see `deploy/README.md`.
 
 ```sh
 nix build .#mac    # on a Mac with Xcode 26+; runs the tests
@@ -10,7 +11,7 @@ nix build .#mac    # on a Mac with Xcode 26+; runs the tests
 
 - `Core/`: the certificate (`CertBuilder`, which must build exactly what
   `internal/grantcert` does), the key, and the approver API.
-- `App/`: the menu, the request window and notifications.
+- `App/`: the request popup, the menu and notifications.
 - `Helper/`: the root daemon that keeps the key and the server token.
 - `Tests/`: run by the build, against the vectors Go and Android share.
 
@@ -32,8 +33,8 @@ of the app it was built with (by cdhash) talk to it. The app has the hardened
 runtime, so other programs can't debug it or load code into it.
 
 This doesn't protect against root on the Mac, which could replace the app and
-wait for a fingerprint. Every session still needs a grant on the server, and
-the other approvers hear of each one.
+wait for a fingerprint. Every session still needs a grant on the server, where
+it's recorded.
 
 ## Hearing of requests
 

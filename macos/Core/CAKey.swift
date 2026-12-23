@@ -46,12 +46,11 @@ struct SealedCAKey: Codable, Equatable {
             encapsulated: secret.encapsulated, sealed: box.combined!)
     }
 
-    /// Signs data after a Touch ID prompt that says reason. Returns the raw
-    /// PKCS#1 v1.5 SHA-512 signature. Blocks: call it off the main thread.
-    func sign(_ data: Data, reason: String) throws -> Data {
-        let context = LAContext()
-        context.localizedReason = reason
-        context.localizedFallbackTitle = "" // no "Use Password…"
+    /// Signs data. context must have just been given a fingerprint, which is
+    /// what lets the Secure Enclave use its key; without one, macOS asks for
+    /// it. Returns the raw PKCS#1 v1.5 SHA-512 signature. Blocks: call it off
+    /// the main thread.
+    func sign(_ data: Data, context: LAContext) throws -> Data {
         let publicBlob = try SSHPublicKey(line: publicKey).blob
 
         let enclaveKey = try SecureEnclave.MLKEM1024.PrivateKey(
@@ -74,19 +73,5 @@ struct SealedCAKey: Codable, Equatable {
 
     private static func wrappingKey(_ secret: SymmetricKey) -> SymmetricKey {
         HKDF<SHA512>.deriveKey(inputKeyMaterial: secret, info: Data("writ mac approver: CA key v1".utf8), outputByteCount: 32)
-    }
-
-    /// Whether error is the person dismissing the Touch ID prompt.
-    static func isCancellation(_ error: Error) -> Bool {
-        var e: NSError? = error as NSError
-        while let current = e {
-            if current.domain == LAError.errorDomain,
-               [LAError.userCancel, .systemCancel, .appCancel, .userFallback].contains(where: { $0.rawValue == current.code }) {
-                return true
-            }
-            if current.domain == NSOSStatusErrorDomain, current.code == Int(errSecUserCanceled) { return true }
-            e = current.userInfo[NSUnderlyingErrorKey] as? NSError
-        }
-        return false
     }
 }

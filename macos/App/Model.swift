@@ -1,4 +1,5 @@
 import AppKit
+import LocalAuthentication
 import SwiftUI
 
 /// What the helper keeps for this user.
@@ -56,8 +57,6 @@ final class Model: ObservableObject {
     @Published private(set) var offline: String?
     /// The latest of every grant with a window open, decided or not.
     @Published private(set) var details: [String: Grant] = [:]
-    /// Grants being decided right now.
-    @Published private(set) var busy: Set<String> = []
 
     private var polling: Task<Void, Never>?
     private var windows: [String: NSWindow] = [:]
@@ -110,6 +109,7 @@ final class Model: ObservableObject {
     func reset() async {
         polling?.cancel()
         grants = []
+        Popup.shared.sync([])
         do {
             try await HelperClient.save(nil)
             state = nil
@@ -160,72 +160,59 @@ final class Model: ObservableObject {
         for g in latest {
             if details[g.id] != nil { details[g.id] = g }
             let was = old[g.id]
-            if g.isPending, was == nil {
-                Notifications.shared.request(g)
-            } else if g.isActive, let was, was.isActive, let from = was.expiresAt, let to = g.expiresAt, to > from {
+            if g.isActive, let was, was.isActive, let from = was.expiresAt, let to = g.expiresAt, to > from {
                 Notifications.shared.extended(g)
             }
         }
-        // Whatever is no longer waiting: stop asking, and learn how it went if
-        // it's on screen.
+        Popup.shared.sync(pending)
+        // Windows open on access that has ended show how.
         let ids = Set(latest.map(\.id))
-        for g in old.values where g.isPending {
-            if latest.contains(where: { $0.id == g.id && $0.isPending }) { continue }
-            Notifications.shared.withdraw(g.id)
-        }
         for id in details.keys where !ids.contains(id) { refresh(id) }
     }
 
     private func refresh(_ id: String) {
-        guard let api else { return }
         Task {
-            if let g = try? await api.grant(id), details[id] != nil { details[id] = g }
+            if let g = try? await fetch(id), details[id] != nil { details[id] = g }
         }
+    }
+
+    func fetch(_ id: String) async throws -> Grant {
+        guard let api else { throw WritError("This Mac isn’t paired") }
+        return try await api.grant(id)
     }
 
     // MARK: Deciding
 
-    /// Asks for a fingerprint, signs the certificate and sends it. Returns
-    /// false if the person dismissed the prompt.
-    func approve(_ g: Grant, machines: [String], until: Date) async throws -> Bool {
-        guard let api, let key = state?.caKey, !busy.contains(g.id) else { return false }
-        busy.insert(g.id)
-        defer { busy.remove(g.id) }
-        let machines = try CertBuilder.normalize(machines)
+    /// Signs the certificate and sends it. context is one a fingerprint has
+    /// just been given to.
+    func approve(_ g: Grant, machines: [String], until: Date, context: LAContext) async throws -> Grant {
+        guard let api, let key = state?.caKey else { throw WritError("This Mac isn’t paired") }
         let (unsigned, lease) = try Approval.certificate(
             for: g, machines: machines, until: until, caKey: SSHPublicKey(line: key.publicKey))
-        // macOS puts "Writ is trying to" in front.
-        let reason = "approve \(g.agent)’s access to \(machinesLabel(machines)) until \(lease.short)"
         let signature: Data
         do {
-            signature = try await Task.detached(priority: .userInitiated) {
-                try key.sign(unsigned.tbs, reason: reason)
-            }.value
-        } catch where SealedCAKey.isCancellation(error) {
-            return false
+            signature = try await Task.detached(priority: .userInitiated) { try key.sign(unsigned.tbs, context: context) }.value
         } catch {
             throw WritError("Couldn’t sign: \(error.localizedDescription) If this Mac’s fingerprints have changed, "
                 + "its key no longer works: choose Reset This Mac in the menu and pair it again.")
         }
-        decided(try await api.approve(g.id, certificate: unsigned.finish(signature: signature), leaseUntil: lease))
-        return true
+        let done = try await api.approve(g.id, certificate: unsigned.finish(signature: signature), leaseUntil: lease)
+        decided(done)
+        return done
     }
 
     func deny(_ id: String, reason: String) async throws {
-        guard let api, busy.insert(id).inserted else { return }
-        defer { busy.remove(id) }
+        guard let api else { return }
         decided(try await api.deny(id, reason: reason))
     }
 
     func revoke(_ id: String, reason: String) async throws {
-        guard let api, busy.insert(id).inserted else { return }
-        defer { busy.remove(id) }
+        guard let api else { return }
         decided(try await api.revoke(id, reason: reason))
     }
 
     /// Shows a decision made here at once, without waiting to hear it back.
     private func decided(_ g: Grant) {
-        Notifications.shared.withdraw(g.id)
         if details[g.id] != nil { details[g.id] = g }
         if let i = grants.firstIndex(where: { $0.id == g.id }) {
             if g.isActive { grants[i] = g } else { grants.remove(at: i) }
@@ -234,8 +221,13 @@ final class Model: ObservableObject {
 
     // MARK: Windows
 
+    /// Opens a request: on screen to decide if it's waiting, else in a window.
     func open(_ id: String) {
         if let g = grants.first(where: { $0.id == id }) {
+            if g.isPending {
+                Popup.shared.show(g)
+                return
+            }
             details[id] = g
         } else if details[id] == nil {
             guard let api else { return }
@@ -251,7 +243,7 @@ final class Model: ObservableObject {
         }
         if windows[id] == nil {
             let window = NSWindow(contentViewController: NSHostingController(rootView: GrantView(id: id).environmentObject(self)))
-            window.title = "Access Request"
+            window.title = "Access"
             window.styleMask = [.titled, .closable, .resizable]
             window.isReleasedWhenClosed = false
             window.center()

@@ -106,7 +106,7 @@ PUT  /api/push-token            {token}
 ```
 
 When one approver approves, denies or revokes, the others get a
-`grant_decided` push, so they stop asking and you see it everywhere.
+`grant_decided` push, so they stop asking.
 
 A name can be paired again once its approver is revoked; the old one is kept,
 renamed, for the grants it decided.

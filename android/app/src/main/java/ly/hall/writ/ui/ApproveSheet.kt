@@ -175,6 +175,26 @@ fun ApproveSheet(grantId: String, mode: String, onClose: () -> Unit) {
         }
     }
 
+    // Decided on another device while this is open: nothing left to ask, so
+    // go. Not while something is being sent or signed here; that finds out by
+    // itself.
+    val waiting = when (val s = state) {
+        is SheetState.Review -> !s.busy
+        is SheetState.Denying -> !s.busy
+        else -> false
+    }
+    LaunchedEffect(grantId, waiting) {
+        while (waiting) {
+            delay(2000)
+            val now = runCatching { prefs.api().grant(grantId) }.getOrNull() ?: continue
+            if (now.state != "pending") {
+                Notify.cancel(context, grantId)
+                onClose()
+                break
+            }
+        }
+    }
+
     // Finished one way or another: close by itself.
     LaunchedEffect(state) {
         when (state) {
