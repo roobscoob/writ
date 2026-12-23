@@ -29,9 +29,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
         ) { _ in MainActor.assumeIsolated { Model.shared.poll() } }
-        Task {
-            await Notifications.shared.start()
-            await Model.shared.start()
-        }
+        // Apart, since the first waits for an answer to macOS's permission prompt.
+        Task { await Notifications.shared.start() }
+        Task { await Model.shared.start() }
     }
 }
