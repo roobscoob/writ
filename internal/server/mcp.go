@@ -220,6 +220,7 @@ func (s *Server) requestTool(ctx context.Context, req *mcp.CallToolRequest, in r
 	if err != nil {
 		return nil, nil, err
 	}
+	s.grantChanged(g.ID)
 	s.opts.Notifier.GrantRequested(ctx, g)
 	return s.waitAndReport(ctx, req, g.ID, in.WaitSeconds, public)
 }
@@ -367,7 +368,7 @@ func (s *Server) extendTool(ctx context.Context, req *mcp.CallToolRequest, in ex
 	if err != nil {
 		return nil, nil, err
 	}
-	s.hub.notify(g.ID)
+	s.grantChanged(g.ID)
 	s.opts.Notifier.GrantExtended(ctx, g, old)
 	return text(fmt.Sprintf("Access under %s now lasts until %s (was %s). The user has been notified.\n",
 		g.ID, g.ExpiresAt.Format(time.RFC3339), old.Format(time.RFC3339))), nil, nil

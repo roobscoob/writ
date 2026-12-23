@@ -2,11 +2,14 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -59,6 +62,10 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "unknown or expired pairing code")
 		return
 	}
+	if errors.Is(err, store.ErrConflict) {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
 	if err != nil {
 		s.internalError(w, err)
 		return
@@ -67,24 +74,87 @@ func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, api.PairResponse{Token: token, Approver: a.Name})
 }
 
+const maxGrantsWait = 60 * time.Second
+
+// handleListGrants returns pending and active grants, or with ?state=all
+// every recent one. The response has an ETag. With ?wait=N and that tag in
+// If-None-Match, it waits up to N seconds for the list to change and answers
+// 304 if it doesn't: how the Mac app hears of requests without a push
+// service.
 func (s *Server) handleListGrants(w http.ResponseWriter, r *http.Request, _ store.Approver) {
-	grants, err := s.store.ListGrants(r.Context(), 500)
+	all := r.URL.Query().Get("state") == "all"
+	waitSeconds, _ := strconv.Atoi(r.URL.Query().Get("wait"))
+	wait := min(time.Duration(max(waitSeconds, 0))*time.Second, maxGrantsWait)
+	seen := r.Header.Get("If-None-Match")
+	deadline := s.now().Add(wait)
+	for {
+		changed := s.hub.wait(grantsTopic)
+		body, next, err := s.listGrants(r.Context(), all)
+		if err != nil {
+			s.internalError(w, err)
+			return
+		}
+		sum := sha256.Sum256(body)
+		tag := `"` + hex.EncodeToString(sum[:16]) + `"`
+		w.Header().Set("ETag", tag)
+		if tag != seen {
+			w.Header().Set("Content-Type", "application/json")
+			w.Write(body)
+			return
+		}
+		now := s.now()
+		if !now.Before(deadline) {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		// A request lapsing or access expiring changes the list too, with
+		// nothing to announce it.
+		wake := deadline
+		if !next.IsZero() && next.Before(wake) {
+			wake = next
+		}
+		timer := time.NewTimer(max(wake.Sub(now), 10*time.Millisecond))
+		select {
+		case <-changed:
+		case <-timer.C:
+		case <-r.Context().Done():
+			timer.Stop()
+			return
+		}
+		timer.Stop()
+	}
+}
+
+// listGrants is the grants list as JSON, and when it will next change by
+// itself (zero if it won't).
+func (s *Server) listGrants(ctx context.Context, all bool) ([]byte, time.Time, error) {
+	grants, err := s.store.ListGrants(ctx, 500)
 	if err != nil {
-		s.internalError(w, err)
-		return
+		return nil, time.Time{}, err
 	}
 	// "open" (the default) is what needs attention or is live: pending and
 	// active grants.
-	all := r.URL.Query().Get("state") == "all"
 	now := s.now()
+	var next time.Time
 	out := []api.Grant{}
 	for _, g := range grants {
 		st := g.State(now)
-		if all || st == store.StatePending || st == store.StateActive {
+		var ends time.Time
+		switch st {
+		case store.StatePending:
+			ends = g.RequestedExpiresAt
+		case store.StateActive:
+			ends = g.ExpiresAt
+		}
+		if !ends.IsZero() && (next.IsZero() || ends.Before(next)) {
+			next = ends
+		}
+		if all || !ends.IsZero() {
 			out = append(out, toAPIGrant(g, now))
 		}
 	}
-	writeJSON(w, http.StatusOK, out)
+	body, err := json.Marshal(out)
+	return append(body, '\n'), next, err
 }
 
 func (s *Server) handleGetGrant(w http.ResponseWriter, r *http.Request, _ store.Approver) {
@@ -118,10 +188,10 @@ func (s *Server) handleApprove(w http.ResponseWriter, r *http.Request, a store.A
 		s.storeError(w, err)
 		return
 	}
-	s.hub.notify(g.ID)
+	s.grantChanged(g.ID)
 	s.log.Info("grant approved", "id", g.ID, "approver", a.Name, "machines", approval.Machines,
 		"until", approval.LeaseUntil, "extendable_until", approval.ExpiresAt)
-	s.respondGrant(w, r, g.ID)
+	s.respondDecided(w, r, g.ID, a)
 }
 
 // checkApproval checks that certificate is a current writ certificate for
@@ -188,9 +258,9 @@ func (s *Server) handleDeny(w http.ResponseWriter, r *http.Request, a store.Appr
 		s.storeError(w, err)
 		return
 	}
-	s.hub.notify(id)
+	s.grantChanged(id)
 	s.log.Info("grant denied", "id", id, "approver", a.Name)
-	s.respondGrant(w, r, id)
+	s.respondDecided(w, r, id, a)
 }
 
 func (s *Server) handleRevoke(w http.ResponseWriter, r *http.Request, a store.Approver) {
@@ -203,9 +273,9 @@ func (s *Server) handleRevoke(w http.ResponseWriter, r *http.Request, a store.Ap
 		s.storeError(w, err)
 		return
 	}
-	s.hub.notify(id)
+	s.grantChanged(id)
 	s.log.Info("grant revoked", "id", id, "approver", a.Name)
-	s.respondGrant(w, r, id)
+	s.respondDecided(w, r, id, a)
 }
 
 func (s *Server) handleListMachines(w http.ResponseWriter, r *http.Request, _ store.Approver) {
@@ -270,12 +340,15 @@ func (s *Server) grantOr404(w http.ResponseWriter, r *http.Request) (store.Grant
 	return g, true
 }
 
-func (s *Server) respondGrant(w http.ResponseWriter, r *http.Request, id string) {
+// respondDecided answers with the grant approver a just decided, and tells
+// the other approvers.
+func (s *Server) respondDecided(w http.ResponseWriter, r *http.Request, id string, a store.Approver) {
 	g, err := s.store.Grant(r.Context(), id)
 	if err != nil {
 		s.internalError(w, err)
 		return
 	}
+	s.opts.Notifier.GrantDecided(r.Context(), g, a)
 	writeJSON(w, http.StatusOK, toAPIGrant(g, s.now()))
 }
 

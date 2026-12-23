@@ -17,6 +17,7 @@ import (
 type recorder struct {
 	mu       sync.Mutex
 	extended []string
+	decided  []string
 }
 
 func (r *recorder) GrantRequested(context.Context, store.Grant) {}
@@ -25,6 +26,12 @@ func (r *recorder) GrantExtended(_ context.Context, g store.Grant, old time.Time
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.extended = append(r.extended, g.ID+" "+old.UTC().Format(time.RFC3339)+" -> "+g.ExpiresAt.UTC().Format(time.RFC3339))
+}
+
+func (r *recorder) GrantDecided(_ context.Context, g store.Grant, by store.Approver) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.decided = append(r.decided, g.ID+" "+string(g.Status)+" by "+by.Name)
 }
 
 func TestExtend(t *testing.T) {

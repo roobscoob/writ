@@ -161,9 +161,28 @@ type Approver struct {
 	RevokedAt time.Time
 }
 
+// approverNameFree returns ErrConflict if an approver called name is paired
+// and not revoked.
+func approverNameFree(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, name string) error {
+	var n int
+	if err := q.QueryRowContext(ctx,
+		`SELECT count(*) FROM approvers WHERE name = ? AND revoked_at IS NULL`, name).Scan(&n); err != nil {
+		return err
+	}
+	if n > 0 {
+		return fmt.Errorf("%w: approver %q is already paired; revoke it first, or use another name", ErrConflict, name)
+	}
+	return nil
+}
+
 // CreatePairingCode makes a one-time code that lets a device register as the
 // approver called name.
 func (s *Store) CreatePairingCode(ctx context.Context, name string, ttl time.Duration) (string, error) {
+	if err := approverNameFree(ctx, s.db, name); err != nil {
+		return "", err
+	}
 	raw := rand.Text()[:8]
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO pairing_codes (code_hash, name, expires_at) VALUES (?, ?, ?)`,
@@ -179,7 +198,9 @@ func normalizeCode(code string) string {
 }
 
 // Pair spends a pairing code, registering an approver with caKey, and returns
-// the approver and its bearer token.
+// the approver and its bearer token. A revoked approver's name can be used
+// again: the old one is renamed, since the grants it decided still point to
+// it.
 func (s *Store) Pair(ctx context.Context, code, caKey, pushToken string) (Approver, string, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -196,6 +217,13 @@ func (s *Store) Pair(ctx context.Context, code, caKey, pushToken string) (Approv
 		return Approver{}, "", ErrNotFound
 	}
 	if err != nil {
+		return Approver{}, "", err
+	}
+	if err := approverNameFree(ctx, tx, name); err != nil {
+		return Approver{}, "", err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE approvers SET name = name || ' (revoked #' || id || ')' WHERE name = ?`, name); err != nil {
 		return Approver{}, "", err
 	}
 	token := "writ_approver_" + rand.Text()

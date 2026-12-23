@@ -73,7 +73,7 @@ object Notify {
         nm.createNotificationChannel(channel)
         nm.createNotificationChannel(
             NotificationChannel(CHANGES_CHANNEL, "Access changes", NotificationManager.IMPORTANCE_DEFAULT).apply {
-                description = "An agent extended access you'd already approved"
+                description = "An agent extended its access, or another of your devices decided a request"
             },
         )
     }
@@ -211,6 +211,28 @@ object Notify {
     fun extendedUnfetched(context: Context, grantId: String, title: String, text: String) =
         postChange(context, grantId, title, text)
 
+    /**
+     * Another device decided a request: stops asking about it here, and says
+     * what was decided. g is null if it couldn't be fetched.
+     */
+    fun decided(context: Context, grantId: String, g: Grant?) {
+        cancel(context, grantId)
+        if (g == null) {
+            postChange(context, grantId, "Request decided", "Another of your devices decided an access request.")
+            return
+        }
+        val machines = machinesLabel(g.machines ?: g.requestedMachines)
+        val by = (if (g.state == "revoked") g.revokedBy else g.approver) ?: "another device"
+        val title = when (g.state) {
+            "active" -> "Approved on $by"
+            "denied" -> "Denied on $by"
+            "revoked" -> "Revoked on $by"
+            else -> "Decided on $by"
+        }
+        val until = if (g.state == "active") parseTime(g.expiresAt)?.short() else null
+        postChange(context, grantId, title, "${g.name}\n$machines" + (until?.let { " until $it" } ?: ""))
+    }
+
     private fun postChange(context: Context, grantId: String, title: String, text: String) {
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
@@ -226,6 +248,7 @@ object Notify {
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(title)
             .setContentText(text)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
             .setCategory(NotificationCompat.CATEGORY_STATUS)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setAutoCancel(true)
@@ -313,6 +336,11 @@ class PushService : FirebaseMessagingService() {
             } else {
                 Notify.extendedUnfetched(this, id, data["title"] ?: "Access extended", data["body"] ?: "Open writ to see the change.")
             }
+            return
+        }
+        if (data["type"] == "grant_decided") {
+            val g = runBlocking { withTimeoutOrNull(10_000) { runCatching { prefs.api().grant(id) }.getOrNull() } }
+            Notify.decided(this, id, g)
             return
         }
         if (data["type"] != "grant_requested") return

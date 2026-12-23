@@ -22,6 +22,10 @@ type Notifier interface {
 	// GrantExtended says an agent moved its lease (from old to g.ExpiresAt);
 	// it needed no approval, so this is how the approver hears of it.
 	GrantExtended(ctx context.Context, g store.Grant, old time.Time)
+	// GrantDecided says an approver approved, denied or revoked a grant, so
+	// the others can stop asking about it, and so a decision made on one
+	// device is seen on the rest.
+	GrantDecided(ctx context.Context, g store.Grant, by store.Approver)
 }
 
 type LogNotifier struct{ Logger *slog.Logger }
@@ -32,6 +36,10 @@ func (n LogNotifier) GrantRequested(_ context.Context, g store.Grant) {
 
 func (n LogNotifier) GrantExtended(_ context.Context, g store.Grant, old time.Time) {
 	n.Logger.Info("grant extended", "id", g.ID, "agent", g.AgentName, "from", old, "to", g.ExpiresAt)
+}
+
+func (n LogNotifier) GrantDecided(_ context.Context, g store.Grant, by store.Approver) {
+	n.Logger.Info("grant decided", "id", g.ID, "agent", g.AgentName, "status", g.Status, "by", by.Name)
 }
 
 type Options struct {
@@ -147,8 +155,18 @@ func (s *Server) PublicHandler() http.Handler {
 
 func healthz(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok\n")) }
 
-// hub wakes waiters: tool calls waiting on a grant's decision, and
-// approvers tailing a session ("session:<id>").
+// grantsTopic is notified when any grant is requested, decided or extended.
+const grantsTopic = "grants"
+
+// grantChanged wakes whoever is waiting on grant id, or on any grant.
+func (s *Server) grantChanged(id string) {
+	s.hub.notify(id)
+	s.hub.notify(grantsTopic)
+}
+
+// hub wakes waiters: tool calls waiting on a grant's decision, approvers
+// waiting for any grant to change (grantsTopic), and approvers tailing a
+// session ("session:<id>").
 type hub struct {
 	mu      sync.Mutex
 	waiters map[string]chan struct{}

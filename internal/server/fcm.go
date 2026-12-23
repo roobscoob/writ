@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/roobscoob/writ/internal/store"
@@ -50,10 +51,16 @@ func (f *FCM) GrantExtended(_ context.Context, g store.Grant, _ time.Time) {
 	f.push("grant_extended", g.ID, "Access extended", "An agent extended its SSH access")
 }
 
-// push sends every approver a data message about a grant. It carries only the
-// grant ID and generic text: Google never sees what was asked for, and the app
-// fetches the rest over the tailnet. It doesn't hold up the agent's reply.
-func (f *FCM) push(kind, grantID, title, body string) {
+// GrantDecided tells every approver but the one who decided.
+func (f *FCM) GrantDecided(_ context.Context, g store.Grant, by store.Approver) {
+	f.push("grant_decided", g.ID, "Request decided", "Another of your devices decided an access request", by.ID)
+}
+
+// push sends every approver, except the ones given, a data message about a
+// grant. It carries only the grant ID and generic text: Google never sees what
+// was asked for, and the app fetches the rest over the tailnet. It doesn't
+// hold up the caller's reply.
+func (f *FCM) push(kind, grantID, title, body string, except ...int64) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
@@ -64,7 +71,7 @@ func (f *FCM) push(kind, grantID, title, body string) {
 		}
 		sent := 0
 		for _, a := range approvers {
-			if a.PushToken == "" || !a.RevokedAt.IsZero() {
+			if a.PushToken == "" || !a.RevokedAt.IsZero() || slices.Contains(except, a.ID) {
 				continue
 			}
 			sent++
@@ -77,7 +84,7 @@ func (f *FCM) push(kind, grantID, title, body string) {
 			}
 			f.log.Info("pushed", "kind", kind, "approver", a.Name, "grant", grantID, "message", name)
 		}
-		if sent == 0 {
+		if sent == 0 && len(except) == 0 {
 			f.log.Warn("no approver has a push token", "grant", grantID)
 		}
 	}()
@@ -129,6 +136,12 @@ func (n bothNotifiers) GrantRequested(ctx context.Context, g store.Grant) {
 func (n bothNotifiers) GrantExtended(ctx context.Context, g store.Grant, old time.Time) {
 	for _, x := range n {
 		x.GrantExtended(ctx, g, old)
+	}
+}
+
+func (n bothNotifiers) GrantDecided(ctx context.Context, g store.Grant, by store.Approver) {
+	for _, x := range n {
+		x.GrantDecided(ctx, g, by)
 	}
 }
 

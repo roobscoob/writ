@@ -97,7 +97,11 @@
             };
           };
         }
-        // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux { inherit sshStatic; };
+        // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux { inherit sshStatic; }
+        // lib.optionalAttrs pkgs.stdenv.hostPlatform.isDarwin {
+          # The Mac approver: Writ.app and its root helper (macos/).
+          mac = pkgs.callPackage ./macos/package.nix { };
+        };
 
         devShells.default = pkgs.mkShell {
           packages = [
@@ -127,6 +131,49 @@
       }
     )
     // {
+      # The Mac approver on a nix-darwin machine: the menu bar app, started at
+      # login, and the root helper that keeps its key.
+      darwinModules.approver =
+        {
+          config,
+          lib,
+          pkgs,
+          ...
+        }:
+        let
+          cfg = config.services.writ-approver;
+        in
+        {
+          options.services.writ-approver = {
+            enable = lib.mkEnableOption "approving writ requests from this Mac";
+            package = lib.mkOption {
+              type = lib.types.package;
+              default = self.packages.${pkgs.stdenv.hostPlatform.system}.mac;
+            };
+          };
+          config = lib.mkIf cfg.enable {
+            environment.systemPackages = [ cfg.package ];
+            # Both use `command`, which waits for the Nix store to be mounted.
+            launchd.daemons.writ-approver-helper = {
+              command = "${cfg.package}/libexec/writ-approver-helper";
+              serviceConfig = {
+                MachServices."ly.hall.writ.approver-helper" = true;
+                StandardErrorPath = "/var/log/writ-approver-helper.log";
+              };
+            };
+            launchd.user.agents.writ-approver = {
+              command = "${cfg.package}/Applications/Writ.app/Contents/MacOS/Writ";
+              serviceConfig = {
+                RunAtLoad = true;
+                # Relaunch after a crash, but not after Quit.
+                KeepAlive.SuccessfulExit = false;
+                ProcessType = "Interactive";
+                LimitLoadToSessionType = "Aqua";
+              };
+            };
+          };
+        };
+
       # The outpost on a NixOS machine: the agent user (uid 2222) and the
       # service. The config, which holds the outpost token, stays out of the
       # store, at /var/lib/writ-outpost/outpost.json.
