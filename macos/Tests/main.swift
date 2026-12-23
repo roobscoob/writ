@@ -57,5 +57,42 @@ let (_, lease) = try Approval.certificate(for: grant, machines: ["kokuzo"], unti
 check(lease == requested.addingTimeInterval(-3601 + Approval.extensionCeiling), "the lease stops at the ceiling")
 check((try? Approval.certificate(for: grant, machines: ["kokuzo"], until: now, caKey: ssh, now: now)) == nil, "an end in the past is refused")
 
+// The popup's requests: one after another, and decided here or elsewhere.
+func request(_ id: String, _ serial: UInt64) -> Grant {
+    var g = grant
+    g.id = id
+    g.serial = serial
+    return g
+}
+let (a, b, c) = (request("a", 1), request("b", 2), request("c", 3))
+do {
+    var q = RequestQueue()
+    check(q.sync([]) == .none && q.current == nil, "queue: nothing pending, nothing shown")
+    check(q.sync([a]) == .started && q.current?.grant == a && q.current?.phase == .ready, "queue: a request comes up")
+    q.set(.working, for: "a")
+    q.set(.done(approved: true, "Approved"), for: "a")
+    check(q.sync([]) == .none && q.current?.phase.isDone == true, "queue: its outcome stays up when it leaves the list")
+    check(q.leave("a") && q.current == nil, "queue: then it goes")
+    check(q.sync([a]) == .none, "queue: a list from before it was decided doesn't bring it back")
+    check(q.sync([b]) == .started && q.current?.phase == .ready, "queue: the next request starts undecided, not as the last one ended")
+    check(q.sync([]) == .endedElsewhere(b), "queue: and notices being decided elsewhere")
+}
+do {
+    var q = RequestQueue()
+    _ = q.sync([b, a, c])
+    check(q.current?.grant == a && q.waiting == [b, c], "queue: several take turns, oldest first")
+    q.set(.done(approved: false, "Denied"), for: "a")
+    check(q.leave("a") && q.current?.grant == b && q.current?.phase == .ready, "queue: one waiting behind also starts undecided")
+    q.set(.done(approved: true, "late"), for: "a")
+    check(q.current?.phase == .ready, "queue: a late answer about the last one doesn't touch this one")
+    check(!q.leave("a") && !q.leave("b") && q.current?.grant == b, "queue: only a finished request goes by itself")
+    q.putOffCurrent()
+    check(q.current?.grant == c && q.sync([b, c]) == .none && q.waiting.isEmpty, "queue: one put off doesn't come back by itself")
+    q.show(b)
+    check(q.current?.grant == b && q.waiting == [c] && q.current?.phase == .ready, "queue: but does from the menu, ahead of the one showing")
+    q.set(.working, for: "b")
+    check(q.sync([c]) == .none, "queue: one being decided here isn't taken for decided elsewhere")
+}
+
 print(failures == 0 ? "all passed" : "\(failures) failed")
 exit(failures == 0 ? 0 : 1)

@@ -10,28 +10,20 @@ import SwiftUI
 final class Popup: ObservableObject {
     static let shared = Popup()
 
-    enum Phase: Equatable {
-        /// Touch ID is listening (or about to: see `settle`).
-        case ready
-        /// Touch ID stopped listening; a click starts it again.
-        case paused(String?)
-        case working
-        case done(approved: Bool, String)
-    }
+    typealias Phase = RequestQueue.Phase
 
-    @Published private(set) var grant: Grant?
-    @Published private(set) var phase = Phase.ready
+    @Published private var requests = RequestQueue()
     /// What Touch ID is asked through; a new one for each attempt.
     @Published private(set) var context = LAContext()
-    /// Requests waiting behind this one.
-    @Published private(set) var behind = 0
     @Published var machines: Set<String> = []
     @Published var length = Length.requested
 
-    private var queue: [Grant] = []
-    /// Put off with Not Now: still in the menu, but not brought up again.
-    private var putOff: Set<String> = []
     private var panel: Panel?
+
+    var grant: Grant? { requests.current?.grant }
+    var phase: Phase { requests.current?.phase ?? .ready }
+    /// Requests waiting behind this one.
+    var behind: Int { requests.waiting.count }
 
     /// Long enough that a touch meant for something else, as this appears,
     /// doesn't approve it.
@@ -47,16 +39,10 @@ final class Popup: ObservableObject {
 
     /// Brings up requests not seen before, and drops ones decided elsewhere.
     func sync(_ pending: [Grant]) {
-        let ids = Set(pending.map(\.id))
-        putOff.formIntersection(ids)
-        queue.removeAll { !ids.contains($0.id) }
-        let known = Set(queue.map(\.id)).union(putOff).union([grant?.id].compactMap { $0 })
-        queue += pending.filter { !known.contains($0.id) }.sorted { $0.serial < $1.serial }
-        behind = queue.count
-        if let g = grant {
-            if !ids.contains(g.id), phase != .working, !isDone { decidedElsewhere(g) }
-        } else {
-            next()
+        switch requests.sync(pending) {
+        case .none: break
+        case .started: begin()
+        case .endedElsewhere(let g): decidedElsewhere(g)
         }
     }
 
@@ -66,58 +52,62 @@ final class Popup: ObservableObject {
             present()
             return
         }
-        putOff.remove(g.id)
-        queue.removeAll { $0.id == g.id }
-        if let current = grant, !isDone { queue.insert(current, at: 0) }
-        queue.insert(g, at: 0)
-        next()
+        requests.show(g)
+        begin()
     }
 
     func notNow() {
-        if let g = grant { putOff.insert(g.id) }
-        next()
+        requests.putOffCurrent()
+        begin()
     }
 
-    private var isDone: Bool { if case .done = phase { true } else { false } }
-
-    private func next() {
+    /// Puts up the current request from the start, or goes away if there's
+    /// none.
+    private func begin() {
         stopListening()
-        guard !queue.isEmpty else {
-            grant = nil
+        guard let g = grant else {
             panel?.orderOut(nil)
             return
         }
-        let g = queue.removeFirst()
-        behind = queue.count
         machines = Set(g.requestedMachines)
         length = .requested
-        grant = g
         present()
         listen()
     }
 
-    private func finish(approved: Bool, _ text: String) {
+    /// Shows how request g ended, then goes on to the next.
+    private func finish(_ g: Grant, approved: Bool, _ text: String) {
+        guard grant?.id == g.id else { return }
         stopListening()
-        phase = .done(approved: approved, text)
-        let id = grant?.id
+        requests.set(.done(approved: approved, text), for: g.id)
         Task {
             try? await Task.sleep(for: .seconds(1.3))
-            if grant?.id == id, isDone { next() }
+            if requests.leave(g.id) { begin() }
         }
     }
 
     private func decidedElsewhere(_ g: Grant) {
         stopListening()
-        phase = .working
-        Task {
-            let now = try? await Model.shared.fetch(g.id)
-            guard grant?.id == g.id else { return }
-            let by = now?.approver ?? "another device"
-            switch now?.state {
-            case "active": finish(approved: true, "Approved on \(by)")
-            case "denied": finish(approved: false, "Denied on \(by)")
-            default: finish(approved: false, "This request is over")
-            }
+        requests.set(.working, for: g.id)
+        Task { finishDecided(g, now: try? await Model.shared.fetch(g.id)) }
+    }
+
+    private func finishDecided(_ g: Grant, now: Grant?) {
+        let by = now?.approver ?? "another device"
+        switch now?.state {
+        case "active": finish(g, approved: true, "Approved on \(by)")
+        case "denied": finish(g, approved: false, "Denied on \(by)")
+        default: finish(g, approved: false, "This request is over")
+        }
+    }
+
+    /// Deciding g here failed: because another device got there first, or for
+    /// a reason to show so it can be tried again.
+    private func failed(_ g: Grant, _ error: Error) async {
+        if let now = try? await Model.shared.fetch(g.id), !now.isPending {
+            finishDecided(g, now: now)
+        } else {
+            requests.set(.paused(error.localizedDescription), for: g.id)
         }
     }
 
@@ -125,12 +115,12 @@ final class Popup: ObservableObject {
 
     /// Listens for a fingerprint, and approves on one.
     func listen() {
-        guard let g = grant, !isDone else { return }
+        guard let g = grant, phase != .working, !phase.isDone else { return }
         stopListening()
         let context = LAContext()
         context.localizedFallbackTitle = "" // no password
         self.context = context // puts its view in the panel, which has to come first
-        phase = .ready
+        requests.set(.ready, for: g.id)
         Task {
             try? await Task.sleep(for: Self.settle)
             guard self.context === context else { return }
@@ -140,7 +130,7 @@ final class Popup: ObservableObject {
                     .deviceOwnerAuthenticationWithBiometrics, localizedReason: "approve \(g.agent)’s access")
             } catch {
                 guard self.context === context else { return }
-                phase = .paused(Self.explain(error))
+                requests.set(.paused(Self.explain(error)), for: g.id)
                 return
             }
             guard self.context === context, grant?.id == g.id else { return }
@@ -170,25 +160,25 @@ final class Popup: ObservableObject {
     // MARK: Deciding
 
     private func approve(_ g: Grant, _ context: LAContext) async {
-        phase = .working
+        requests.set(.working, for: g.id)
         do {
             let done = try await Model.shared.approve(g, machines: Array(machines), until: length.until(g), context: context)
-            finish(approved: true, "Approved until \((done.expiresAt ?? length.until(g)).short)")
+            finish(g, approved: true, "Approved until \((done.expiresAt ?? length.until(g)).short)")
         } catch {
-            phase = .paused(error.localizedDescription)
+            await failed(g, error)
         }
     }
 
     func deny(reason: String = "") {
-        guard let g = grant, phase != .working, !isDone else { return }
+        guard let g = grant, phase != .working, !phase.isDone else { return }
         stopListening()
-        phase = .working
+        requests.set(.working, for: g.id)
         Task {
             do {
                 try await Model.shared.deny(g.id, reason: reason)
-                finish(approved: false, "Denied")
+                finish(g, approved: false, "Denied")
             } catch {
-                phase = .paused(error.localizedDescription)
+                await failed(g, error)
             }
         }
     }
